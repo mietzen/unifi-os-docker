@@ -1,0 +1,4 @@
+{"platforms":[
+  {"platform": "linux/amd64", "runner": "ubuntu-26.04"},
+  {"platform": "linux/arm64", "runner": "ubuntu-26.04-arm"}
+]}

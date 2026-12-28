@@ -1,0 +1,6 @@
+# The build only needs image/ (the extraction script, the patch script and the
+# rootfs overlay).  Everything else - docs, compose file, CI, a locally
+# downloaded installer - stays out of the build context.
+*
+!image/
+!image/**

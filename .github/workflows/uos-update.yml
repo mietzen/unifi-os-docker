@@ -1,0 +1,91 @@
+name: UOS Update
+
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: "Pin the latest UniFi OS Server release"
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Create GitHub App token
+        id: generate-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+          fetch-depth: 0
+
+      - name: Check Ubiquiti firmware feed
+        id: check
+        run: |
+          set -euo pipefail
+          set +e
+          ./scripts/uos-latest.sh --check
+          rc=$?
+          set -e
+          case "${rc}" in
+            0)
+              echo "updated=false" >> "$GITHUB_OUTPUT"
+              ;;
+            10)
+              echo "updated=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::scripts/uos-latest.sh --check failed with exit code ${rc}"
+              exit "${rc}"
+              ;;
+          esac
+
+      - name: Pin the new release
+        if: steps.check.outputs.updated == 'true'
+        run: |
+          set -euo pipefail
+          ./scripts/uos-latest.sh --write
+          if git diff --quiet -- uos-version.env; then
+            echo "uos-version.env is unchanged"
+            exit 0
+          fi
+          set -a
+          . ./uos-version.env
+          set +a
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add uos-version.env
+          git commit -m "chore: pin UniFi OS Server ${UOS_VERSION}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          set -a
+          . ./uos-version.env
+          set +a
+          TAG="v${UOS_VERSION}"
+          # Also publishes the pinned version when no release exists yet, so a
+          # failed run is healed by the next one.
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists, nothing to publish"
+            exit 0
+          fi
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_REF_NAME}" \
+            --title "${TAG}" \
+            --generate-notes

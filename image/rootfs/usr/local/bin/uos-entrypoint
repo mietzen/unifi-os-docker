@@ -1,0 +1,490 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# Entrypoint of the mietzen/unifi-os container.
+#
+# UniFi OS Server upstream expects to be the only thing on its machine: a local
+# PostgreSQL cluster, a local RabbitMQ, everything below /data.  Here the
+# stateful backing services are separate containers, so before handing over to
+# upstream's /root/uos-entrypoint.sh (which in turn execs systemd) this script
+#
+#   * validates the environment it was given,
+#   * waits until the external PostgreSQL and RabbitMQ are reachable,
+#   * creates the directory layout below the mounted volumes,
+#   * writes the per-service configuration that points the apps at the
+#     external PostgreSQL / RabbitMQ,
+#   * generates the console's self-signed certificate on first start.
+#
+# Everything it writes is idempotent, so restarts and image updates keep the
+# state that lives on the volumes.  Nothing here is secret: the secrets come
+# from the environment and are only written into files the owning service can
+# read.
+#
+# RabbitMQ is expected to be reachable in plaintext (amqp://): UniFi Network is
+# configured through SPRING_RABBITMQ_HOST/PORT/USERNAME/PASSWORD and the image
+# ships no broker certificates.  RABBITMQ_URI with amqps:// is rejected instead
+# of being downgraded silently.
+set -Eeuo pipefail
+
+log() { printf '[uos-entrypoint] %s\n' "$*" >&2; }
+die() { printf '[uos-entrypoint] ERROR: %s\n' "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Build metadata: FIRMWARE_PLATFORM, APP_VERSION, APP_MODEL, PRODUCT_NAME.
+# Upstream's entrypoint publishes them as /usr/lib/{platform,version,app_model,
+# product_name}.
+# ---------------------------------------------------------------------------
+if [ -r /etc/uos-docker.env ]; then
+    # shellcheck disable=SC1091
+    . /etc/uos-docker.env
+fi
+: "${FIRMWARE_PLATFORM:?FIRMWARE_PLATFORM is not set (/etc/uos-docker.env)}"
+: "${APP_VERSION:?APP_VERSION is not set (/etc/uos-docker.env)}"
+: "${APP_MODEL:=UOSSERVER}"
+: "${PRODUCT_NAME:=UniFi OS Server}"
+export FIRMWARE_PLATFORM APP_VERSION APP_MODEL PRODUCT_NAME
+
+# ---------------------------------------------------------------------------
+# Environment contract
+# ---------------------------------------------------------------------------
+PGHOST=${PGHOST:-postgres}
+PGPORT=${PGPORT:-5432}
+PGUSER=${PGUSER:-unifi-core}
+RABBITMQ_HOST=${RABBITMQ_HOST:-rabbitmq}
+RABBITMQ_PORT=${RABBITMQ_PORT:-5672}
+RABBITMQ_USERNAME=${RABBITMQ_USERNAME:-unifi}
+RABBITMQ_PASSWORD=${RABBITMQ_PASSWORD:-}
+RABBITMQ_URI=${RABBITMQ_URI:-}
+RABBITMQ_VHOST=''
+if [ -n "$RABBITMQ_URI" ]; then
+    # Only plain amqp:// is wired up: UniFi Network's Spring client is
+    # configured through SPRING_RABBITMQ_HOST/PORT/USERNAME/PASSWORD and the
+    # upstream unit points -Dunifi.rmq.certificates at a certificate directory
+    # that this image does not have.  Refuse amqps:// instead of silently
+    # connecting in plaintext.
+    case $RABBITMQ_URI in
+        amqps://*)
+            die "RABBITMQ_URI must not use amqps:// - TLS to RabbitMQ is not configured in this image, use amqp:// or the RABBITMQ_* variables"
+            ;;
+    esac
+    # amqp://user:password@host:port[/vhost]
+    if [[ $RABBITMQ_URI =~ ^amqp://(([^:@/]+)(:([^@/]*))?@)?([^:/]+)(:([0-9]+))?(/.*)?$ ]]; then
+        RABBITMQ_USERNAME=${BASH_REMATCH[2]:-$RABBITMQ_USERNAME}
+        RABBITMQ_PASSWORD=${BASH_REMATCH[4]:-$RABBITMQ_PASSWORD}
+        RABBITMQ_HOST=${BASH_REMATCH[5]}
+        RABBITMQ_PORT=${BASH_REMATCH[7]:-$RABBITMQ_PORT}
+        RABBITMQ_VHOST=${BASH_REMATCH[8]:-}
+        RABBITMQ_VHOST=${RABBITMQ_VHOST#/}
+    else
+        die "RABBITMQ_URI is not a valid amqp:// URI"
+    fi
+fi
+
+: "${PGPASSWORD:?PGPASSWORD is required (password of the UOS roles in the external PostgreSQL)}"
+PGSUPERUSER_PASSWORD=${PGSUPERUSER_PASSWORD:-}
+UOS_SYSTEM_IP=${UOS_SYSTEM_IP:-}
+[ -n "$RABBITMQ_PASSWORD" ] \
+    || die "RABBITMQ_PASSWORD is required (or set RABBITMQ_URI)"
+
+export PGHOST PGPORT PGUSER PGPASSWORD
+
+# Every one of these ends up in a line based configuration file (yaml, systemd
+# EnvironmentFile, .properties); a line break would silently truncate the value
+# and corrupt the file, so refuse it outright.
+for var in PGHOST PGPORT PGUSER PGPASSWORD PGSUPERUSER_PASSWORD \
+           RABBITMQ_HOST RABBITMQ_PORT RABBITMQ_USERNAME RABBITMQ_PASSWORD \
+           RABBITMQ_URI UOS_SYSTEM_IP; do
+    case ${!var:-} in
+        *$'\n'*|*$'\r'*) die "$var must not contain a line break" ;;
+    esac
+done
+
+log "UOS $APP_VERSION ($FIRMWARE_PLATFORM), PostgreSQL $PGHOST:$PGPORT, RabbitMQ $RABBITMQ_HOST:$RABBITMQ_PORT"
+if [ -z "$PGSUPERUSER_PASSWORD" ]; then
+    # UOS' start-up scripts inspect and create their roles as the postgres
+    # superuser (`psql -U postgres ...`, `sudo -u postgres createuser ...`).
+    # Without its password those calls fail and ulp-go.service can not start.
+    log "WARNING: PGSUPERUSER_PASSWORD is unset - UOS can not check or create its PostgreSQL roles, ulp-go.service will fail to start"
+fi
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+# Escaped value for a double quoted YAML scalar.
+yaml_escape() {
+    local v=$1
+    v=${v//\\/\\\\}
+    v=${v//\"/\\\"}
+    printf '%s' "$v"
+}
+
+# Quote a value for a systemd EnvironmentFile / shell env file when needed.
+env_escape() {
+    local v=$1
+    if [[ $v =~ ^[A-Za-z0-9_./:@%+,=-]*$ ]]; then
+        printf '%s' "$v"
+    else
+        v=${v//\\/\\\\}
+        v=${v//\"/\\\"}
+        printf '"%s"' "$v"
+    fi
+}
+
+# Value for a Java .properties style file (system.properties, UOS' config.props):
+# a backslash starts an escape sequence there and a line break would end the
+# entry, so both have to be escaped.
+props_escape() {
+    local v=$1
+    v=${v//\\/\\\\}
+    v=${v//$'\n'/\\n}
+    v=${v//$'\r'/\\r}
+    printf '%s' "$v"
+}
+
+# write_file <path> <mode> <owner[:group]>   -- content on stdin
+write_file() {
+    local path=$1 mode=$2 owner=$3 tmp
+    tmp=$(mktemp "${path}.XXXXXX")
+    cat >"$tmp"
+    chown "$owner" "$tmp"
+    chmod "$mode" "$tmp"
+    mv -f "$tmp" "$path"
+}
+
+make_dir() {
+    local path=$1 owner=$2 mode=${3:-0755}
+    [ -d "$path" ] || mkdir -p "$path"
+    chown "$owner" "$path"
+    chmod "$mode" "$path"
+}
+
+# "<user>:<group>" if the user exists in the container, empty otherwise.
+owner_of() {
+    local user=$1
+    if getent passwd "$user" >/dev/null 2>&1; then
+        printf '%s:%s' "$user" "$user"
+    fi
+}
+
+# Same, but never empty: falls back to root.
+owner_or_root() {
+    local owner
+    owner=$(owner_of "$1")
+    printf '%s' "${owner:-root:root}"
+}
+
+# A group as upstream names it.  We only need it to make files readable for a
+# service; if upstream ever renames one we would rather keep going (with a
+# loud warning and root ownership) than die in a chown half-way through the
+# start-up.
+group_or_root() {
+    local group=$1
+    if getent group "$group" >/dev/null 2>&1; then
+        printf '%s' "$group"
+    else
+        log "WARNING: group '$group' does not exist in this image, falling back to root ownership"
+        printf 'root'
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Timezone
+# ---------------------------------------------------------------------------
+if [ -n "${TZ:-}" ]; then
+    if [ -e "/usr/share/zoneinfo/${TZ}" ]; then
+        ln -sf "/usr/share/zoneinfo/${TZ}" /etc/localtime
+        printf '%s\n' "$TZ" >/etc/timezone
+        log "timezone set to $TZ"
+    else
+        log "WARNING: unknown TZ '$TZ', leaving the container timezone alone"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Wait for the external backing services
+# ---------------------------------------------------------------------------
+PG_READY_TIMEOUT=120
+RABBITMQ_READY_TIMEOUT=60
+
+pg_is_ready() {
+    local tool
+    tool=$(command -v pg_isready || true)
+    [ -n "$tool" ] || tool=/usr/lib/postgresql/14/bin/pg_isready
+    [ -x "$tool" ] || die "no pg_isready in this image, cannot probe PostgreSQL"
+    "$tool" -h "$PGHOST" -p "$PGPORT" -q
+}
+
+wait_for_postgres() {
+    local waited=0
+    log "waiting for PostgreSQL at $PGHOST:$PGPORT"
+    until pg_is_ready; do
+        if [ "$waited" -ge "$PG_READY_TIMEOUT" ]; then
+            die "PostgreSQL at $PGHOST:$PGPORT did not become ready within ${PG_READY_TIMEOUT}s"
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    log "PostgreSQL is ready"
+}
+
+port_is_open() {
+    (exec 3<>"/dev/tcp/$1/$2") >/dev/null 2>&1
+}
+
+wait_for_rabbitmq() {
+    local waited=0
+    log "waiting for RabbitMQ at $RABBITMQ_HOST:$RABBITMQ_PORT"
+    until port_is_open "$RABBITMQ_HOST" "$RABBITMQ_PORT"; do
+        if [ "$waited" -ge "$RABBITMQ_READY_TIMEOUT" ]; then
+            die "RabbitMQ at $RABBITMQ_HOST:$RABBITMQ_PORT did not become ready within ${RABBITMQ_READY_TIMEOUT}s"
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    log "RabbitMQ is ready"
+}
+
+wait_for_postgres
+wait_for_rabbitmq
+
+# ---------------------------------------------------------------------------
+# Directory layout below the volumes
+# ---------------------------------------------------------------------------
+make_dir /data root:root
+make_dir /persistent root:root
+make_dir /persistent/.config root:root
+make_dir /srv root:root
+
+# unifi-core: console configuration, its http fragments and its logs
+UNIFI_CORE_OWNER=$(owner_or_root unifi-core)
+UNIFI_OWNER=$(owner_or_root unifi)
+
+make_dir /data/unifi-core "$UNIFI_CORE_OWNER"
+make_dir /data/unifi-core/config "$UNIFI_CORE_OWNER"
+make_dir /data/unifi-core/config/http "$UNIFI_CORE_OWNER"
+make_dir /data/unifi-core/config/overrides "$UNIFI_CORE_OWNER"
+make_dir /data/unifi-core/logs "$UNIFI_CORE_OWNER"
+make_dir /srv/unifi-core "$UNIFI_CORE_OWNER"
+
+# UniFi Network: everything Network keeps, including the embedded MongoDB
+make_dir /var/lib/unifi "$UNIFI_OWNER"
+make_dir /var/lib/unifi/db "$UNIFI_OWNER"
+
+# ---------------------------------------------------------------------------
+# Console identity: a UUID that is stable for the lifetime of the volume.
+# Upstream's installer produces version 5 UUIDs, so keep that shape.
+# ---------------------------------------------------------------------------
+if [ -s /data/uos_uuid ]; then
+    UOS_UUID=$(tr -d '[:space:]' </data/uos_uuid)
+else
+    raw=$(cat /proc/sys/kernel/random/uuid)
+    UOS_UUID="${raw:0:14}5${raw:15}"
+    printf '%s\n' "$UOS_UUID" >/data/uos_uuid
+    chmod 0644 /data/uos_uuid
+    log "generated console UUID"
+fi
+export UOS_UUID
+
+# ---------------------------------------------------------------------------
+# Self-signed console certificate (CN unifi.local, RSA 2048, 10 years)
+# ---------------------------------------------------------------------------
+ensure_console_cert() {
+    local dir=/data/unifi-core/config
+    local crt="$dir/unifi-core.crt" key="$dir/unifi-core.key" ca="$dir/ca.crt"
+    local owner
+    owner=$(owner_or_root unifi-core)
+
+    if [ -s "$crt" ] && [ -s "$key" ]; then
+        # A certificate pair is already there - it may be one the user put on
+        # the volume, so never touch it.  Only the self-signed CA is added, and
+        # only when it is missing.
+        if [ ! -s "$ca" ]; then
+            cp "$crt" "$ca.$$"
+            chown "$owner" "$ca.$$"
+            chmod 0644 "$ca.$$"
+            mv -f "$ca.$$" "$ca"
+            log "console certificate exists, adding /data/unifi-core/config/ca.crt"
+        fi
+        chmod 0600 "$key"
+        return 0
+    fi
+
+    command -v openssl >/dev/null 2>&1 || die "openssl is missing, cannot create the console certificate"
+    if [ -s "$crt" ] || [ -s "$key" ]; then
+        log "WARNING: only one of unifi-core.crt/unifi-core.key exists, generating a new pair"
+    fi
+    log "generating the console's self-signed certificate"
+    openssl req -x509 -nodes -newkey rsa:2048 -days 3650 \
+        -subj "/CN=unifi.local" \
+        -addext "subjectAltName=DNS:unifi.local,DNS:localhost,IP:127.0.0.1" \
+        -keyout "$key.$$" -out "$crt.$$" >/dev/null 2>&1 \
+        || die "openssl failed to create the console certificate"
+    cp "$crt.$$" "$ca.$$"
+    mv -f "$key.$$" "$key"
+    mv -f "$crt.$$" "$crt"
+    mv -f "$ca.$$" "$ca"
+    chown "$owner" "$key" "$crt" "$ca"
+    chmod 0600 "$key"
+    chmod 0644 "$crt" "$ca"
+}
+ensure_console_cert
+
+# ---------------------------------------------------------------------------
+# passwords of every UOS PostgreSQL role
+#
+# Read by the PostgreSQL shims in /usr/local/bin: the upstream scripts call the
+# client tools as different users (and through sudo) without a password.
+# ---------------------------------------------------------------------------
+UOS_PG_ROLES=(unifi-core ulp-go uid unifi-credential-server unifi-directory
+              ucs-agent ucs-update unifi-identity-update unifi-network)
+
+{
+    for role in "${UOS_PG_ROLES[@]}"; do
+        printf '%s %s\n' "$role" "$PGPASSWORD"
+    done
+    if [ -n "$PGSUPERUSER_PASSWORD" ]; then
+        printf 'postgres %s\n' "$PGSUPERUSER_PASSWORD"
+    fi
+} | write_file /data/postgres-roles 0640 "root:$(group_or_root postgres)"
+
+# ---------------------------------------------------------------------------
+# unifi-core (node-config overrides)
+# ---------------------------------------------------------------------------
+printf 'logs:\n  enableConsole: true\n' \
+    | write_file /data/unifi-core/config/overrides/production.yaml 0640 "$UNIFI_CORE_OWNER"
+
+{
+    printf 'postgres:\n'
+    printf '  host: "%s"\n' "$(yaml_escape "$PGHOST")"
+    printf '  port: %s\n' "$PGPORT"
+    printf '  database: "unifi-core"\n'
+    printf '  user: "%s"\n' "$(yaml_escape "$PGUSER")"
+    printf '  password: "%s"\n' "$(yaml_escape "$PGPASSWORD")"
+} | write_file /data/unifi-core/config/overrides/local.yaml 0640 "$UNIFI_CORE_OWNER"
+
+# ---------------------------------------------------------------------------
+# The UOS services: one config.props per service, each with its own role
+#
+# upstream points them at a local PostgreSQL (/var/run/postgresql) with an
+# enciphered password; here they talk to the external server with a plain one.
+# log.std/log.std_to_file make them log to the journal instead of a file, and
+# the identity.* overrides keep the console usable without Ubiquiti's cloud.
+# ---------------------------------------------------------------------------
+# service name | PostgreSQL role | database | owner (empty: root)
+pg_services=(
+    "ulp-go                 ulp-go                 ulp-go                 ulp-go"
+    "unifi-credential-server unifi-credential-server unifi-credential-server unifi-credential-server"
+    "ucs-user-assets        unifi-credential-server ucs-user-assets        unifi-credential-server"
+    "unifi-directory        unifi-directory        unifi-directory        unifi-directory"
+    "ucs-agent              ucs-agent              ucs-agent              ucs-agent"
+    "unifi-identity-update  ucs-update             unifi-identity-update  ucs-update"
+    "uid                    uid                    uid                    uid"
+)
+
+write_props() {
+    local svc=$1 role=$2 db=$3 svc_owner
+    svc_owner=$(owner_of "$4")
+    make_dir "/data/${svc}" "${svc_owner:-root:root}"
+    make_dir "/data/${svc}/ws" "${svc_owner:-root:root}"
+
+    {
+        printf '# Written by /usr/local/bin/uos-entrypoint on every start.\n'
+        printf 'db.name = %s\n' "$(props_escape "$db")"
+        printf 'db.host = %s\n' "$(props_escape "$PGHOST")"
+        printf 'db.port = %s\n' "$(props_escape "$PGPORT")"
+        printf 'db.username = %s\n' "$(props_escape "$role")"
+        printf 'db.password = %s\n' "$(props_escape "$PGPASSWORD")"
+        printf 'db.encrypted = false\n'
+        printf 'log.std = true\n'
+        printf 'log.std_to_file.enable = true\n'
+        printf 'identity.cloud.env = dev\n'
+        printf 'identity.device.auth = false\n'
+        printf 'identity.support_cloud_token =\n'
+    } | write_file "/data/${svc}/ws/config.props" 0640 root:root
+
+    # The properties file carries the database password, so only the service
+    # user may read it.  If upstream ever ships a service without its own user
+    # in the image, the file stays root:root 0640 (readable by root, which is
+    # what such a service would run as) and says so out loud.
+    if [ -n "$svc_owner" ]; then
+        chown "$svc_owner" "/data/${svc}/ws/config.props"
+    else
+        log "WARNING: no user '${4}' in this image - /data/${svc}/ws/config.props stays root:root 0640"
+    fi
+}
+
+for entry in "${pg_services[@]}"; do
+    # shellcheck disable=SC2086
+    set -- $entry
+    write_props "$1" "$2" "$3" "$4"
+done
+
+# UOS 6.0's ulp-go only reads its overrides from /etc/ulp-go/config.props.
+make_dir /etc/ulp-go root:root
+if [ -r /data/ulp-go/ws/config.props ]; then
+    install -o root -g "$(group_or_root ulp-go)" -m 0640 \
+        /data/ulp-go/ws/config.props /etc/ulp-go/config.props
+fi
+
+# ---------------------------------------------------------------------------
+# UniFi Network: /var/lib/unifi/env-overrides is read by unifi.service
+# (EnvironmentFile=), the rmq.*/system_ip keys below by Network itself.
+# ---------------------------------------------------------------------------
+{
+    printf '# Written by /usr/local/bin/uos-entrypoint on every start.\n'
+    printf 'UNIFI_MQ_ENABLED=true\n'
+    printf 'UNIFI_POSTGRESQL_HOST=%s\n' "$(env_escape "$PGHOST")"
+    printf 'UNIFI_POSTGRESQL_PORT=%s\n' "$(env_escape "$PGPORT")"
+    printf 'UNIFI_POSTGRESQL_DB_NAME=unifi-network\n'
+    printf 'UNIFI_POSTGRESQL_ADMIN_USER=unifi-network\n'
+    printf 'UNIFI_POSTGRESQL_ADMIN_PASSWORD=%s\n' "$(env_escape "$PGPASSWORD")"
+    printf 'SPRING_RABBITMQ_HOST=%s\n' "$(env_escape "$RABBITMQ_HOST")"
+    printf 'SPRING_RABBITMQ_PORT=%s\n' "$(env_escape "$RABBITMQ_PORT")"
+    printf 'SPRING_RABBITMQ_USERNAME=%s\n' "$(env_escape "$RABBITMQ_USERNAME")"
+    printf 'SPRING_RABBITMQ_PASSWORD=%s\n' "$(env_escape "$RABBITMQ_PASSWORD")"
+    if [ -n "$RABBITMQ_VHOST" ]; then
+        printf 'SPRING_RABBITMQ_VIRTUAL_HOST=%s\n' "$(env_escape "$RABBITMQ_VHOST")"
+    fi
+} | write_file /var/lib/unifi/env-overrides 0640 "root:$(group_or_root unifi)"
+
+# Network's own system.properties: merge, never clobber what Network wrote.
+ensure_system_properties() {
+    local file=/var/lib/unifi/system.properties tmp keep
+    # The file carries the RabbitMQ password: it is created and filled with a
+    # tight umask and only then widened to 0640 for the unifi user.
+    tmp=$(umask 077; mktemp /var/lib/unifi/.system.properties.XXXXXX)
+    if [ -f "$file" ]; then
+        keep='^(rmq\.host|rmq\.port|rmq\.username|rmq\.password)='
+        if [ -n "$UOS_SYSTEM_IP" ]; then
+            keep="${keep}|^system_ip="
+        fi
+        grep -vE "$keep" "$file" >"$tmp" || true
+    fi
+    (
+        umask 077
+        {
+            cat "$tmp"
+            printf 'rmq.host=%s\n' "$(props_escape "$RABBITMQ_HOST")"
+            printf 'rmq.port=%s\n' "$(props_escape "$RABBITMQ_PORT")"
+            printf 'rmq.username=%s\n' "$(props_escape "$RABBITMQ_USERNAME")"
+            printf 'rmq.password=%s\n' "$(props_escape "$RABBITMQ_PASSWORD")"
+            if [ -n "$UOS_SYSTEM_IP" ]; then
+                printf 'system_ip=%s\n' "$(props_escape "$UOS_SYSTEM_IP")"
+            fi
+        } >"${tmp}.new"
+    )
+    chown "$UNIFI_OWNER" "${tmp}.new"
+    chmod 0640 "${tmp}.new"
+    mv -f "${tmp}.new" "$file"
+    rm -f "$tmp"
+}
+ensure_system_properties
+
+# ---------------------------------------------------------------------------
+# Everything is in place.  Upstream creates /persistent/.config, writes
+# /usr/lib/{platform,product_name,app_model,version}, migrates old installs,
+# makes sure eth0 exists and then execs /sbin/init.
+# ---------------------------------------------------------------------------
+log "handing over to the upstream entrypoint"
+exec /root/uos-entrypoint.sh

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# UOS_DOCKER_TIMEDATECTL_WRAPPER
+#
+# unifi-core polls `timedatectl show --value --property=NTPSynchronized` and
+# refuses to serve logins while the answer is "no".  A container shares the
+# clock of its host and has no NTP client of its own, so the answer is always
+# "yes".  Everything else is forwarded to the real binary, which the image
+# keeps as /usr/bin/timedatectl.real.
+set -uo pipefail
+
+REAL=/usr/bin/timedatectl.real
+if [ ! -x "$REAL" ]; then
+    printf 'timedatectl: %s not found\n' "$REAL" >&2
+    exit 127
+fi
+
+# Collect the requested properties and whether --value was given.
+mode=''
+declare -a props=()
+want_value=0
+prev_is_prop=0
+for arg in "$@"; do
+    if [ "$prev_is_prop" = 1 ]; then
+        props+=("$arg")
+        prev_is_prop=0
+        continue
+    fi
+    case $arg in
+        show)          mode=show ;;
+        -p|--property) prev_is_prop=1 ;;
+        --property=*)  props+=("${arg#*=}") ;;
+        -p?*)          props+=("${arg#-p}") ;;
+        --value)       want_value=1 ;;
+    esac
+done
+
+if [ "$mode" = show ]; then
+    answered=1   # assume we can answer unless an unknown property shows up
+    for prop in "${props[@]:-}"; do
+        case $prop in
+            NTPSynchronized|NTP) ;;
+            *) answered=0 ;;
+        esac
+    done
+
+    if [ "$answered" = 1 ]; then
+        for prop in "${props[@]:-}"; do
+            if [ "$want_value" = 1 ]; then
+                printf 'yes\n'
+            else
+                printf '%s=yes\n' "$prop"
+            fi
+        done
+        exit 0
+    fi
+fi
+
+exec "$REAL" "$@"

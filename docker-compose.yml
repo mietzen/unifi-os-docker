@@ -1,0 +1,105 @@
+# UniFi OS Server in Docker, split across three containers:
+#
+#   unifi-os   Ubiquiti's UniFi OS Server payload (this image)
+#   postgres   external PostgreSQL 14 -- hard requirement, PG15+ breaks UniFi Network
+#   rabbitmq   external RabbitMQ 3.13
+#
+# Copy .env.example to .env and set the passwords before the first start:
+#
+#   cp .env.example .env && $EDITOR .env && docker compose up -d
+#
+services:
+  unifi-os:
+    image: mietzen/unifi-os:latest
+    container_name: unifi-os
+    restart: unless-stopped
+    # systemd needs to own the cgroup namespace and real privileges.
+    privileged: true
+    cgroup: host
+    stop_grace_period: 3m
+    tmpfs:
+      - /run
+      - /run/lock
+      - /tmp
+    environment:
+      TZ: ${TZ:-UTC}
+      # External PostgreSQL 14 (see README: "Environment variables").
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGUSER: unifi-core
+      PGPASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env}
+      # UOS' start-up scripts inspect and create their roles as the "postgres"
+      # superuser, so this one is required as well.
+      PGSUPERUSER_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # External RabbitMQ (RABBITMQ_URI would take precedence over these four).
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_USERNAME: unifi
+      RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+      # RABBITMQ_URI: amqp://unifi:${RABBITMQ_PASSWORD}@rabbitmq:5672  # amqp:// only
+      # Optional: address written to UniFi Network's system_ip (inform/STUN address).
+      # UOS_SYSTEM_IP: 192.0.2.10
+    ports:
+      - "11443:443" # console UI / API
+      - "8080:8080" # device inform
+      - "3478:3478/udp" # STUN
+      - "10001:10001/udp" # device discovery
+      - "5514:5514/udp" # syslog
+    volumes:
+      - ./data/unifi-os/data:/data
+      - ./data/unifi-os/srv:/srv
+      - ./data/unifi-os/persistent:/persistent
+      - ./data/unifi-os/unifi:/var/lib/unifi
+      # - ./data/unifi-os/log:/var/log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 3 bash -c '</dev/tcp/127.0.0.1/443' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 5m
+
+  postgres:
+    image: postgres:14
+    container_name: unifi-os-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # Handed to postgres/init.sh, which creates the UniFi OS roles on first start.
+      UOS_DB_PASSWORD: ${PGPASSWORD:?set PGPASSWORD in .env}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/10-unifi-os.sh:ro
+      - ./postgres/init.sql:/opt/unifi-os/init.sql:ro
+    healthcheck:
+      # TCP probe: stays unhealthy while the entrypoint still initializes on the socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 5432 -U postgres -d postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: unifi-os-rabbitmq
+    restart: unless-stopped
+    # Stable node name, otherwise the persisted Mnesia directory is orphaned on recreate.
+    hostname: rabbitmq
+    environment:
+      # Creates the user on first start with full permissions on vhost "/".
+      RABBITMQ_DEFAULT_USER: unifi
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
+    volumes:
+      - ./data/rabbitmq:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    # ports:
+    #   - "15672:15672" # management UI (guest login is disabled once a default user is set)

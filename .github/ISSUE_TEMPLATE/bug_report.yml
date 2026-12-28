@@ -1,0 +1,114 @@
+name: "Bug Report"
+description: Report a problem with the unifi-os container image
+title: "[Bug] "
+labels: bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! To help us reproduce and fix the issue, please provide detailed information below.
+
+        **Do not paste passwords, tokens, API keys or the contents of your `.env` file.** Redact them before posting.
+
+  - type: dropdown
+    id: usage-method
+    attributes:
+      label: How are you running the image?
+      options:
+        - Docker Compose (docker-compose.yml from this repo)
+        - Docker Compose (own stack)
+        - Docker run
+        - Podman
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: execution-details
+    attributes:
+      label: Execution Setup
+      description: |
+        Share the relevant part of your compose file or your `docker run` command.
+        Replace every password with `<redacted>`.
+      placeholder: |
+        services:
+          unifi-os:
+            image: mietzen/unifi-os:latest
+            environment:
+              PGPASSWORD: <redacted>
+              ...
+      render: yaml
+    validations:
+      required: true
+
+  - type: textarea
+    id: describe-the-bug
+    attributes:
+      label: Describe the Bug
+      description: A clear and concise description of what the bug is.
+      placeholder: What happened? What did you expect?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to Reproduce
+      description: What are the exact steps to reproduce the issue?
+      placeholder: |
+        1. Start the stack with ...
+        2. Open https://host:11443 ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Output
+      description: |
+        `docker compose logs unifi-os --tail 200` and the output of
+        `docker exec unifi-os systemctl --failed` usually tell us everything.
+        Remove or redact secrets before posting.
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: image-version
+    attributes:
+      label: Image Version
+      description: Image tag or digest.
+      placeholder: e.g. mietzen/unifi-os:6.0.24 or mietzen/unifi-os@sha256:...
+    validations:
+      required: true
+
+  - type: input
+    id: host-os-arch
+    attributes:
+      label: Host Operating System and Architecture
+      placeholder: e.g. Debian 13 x86_64 / Ubuntu 24.04 arm64 / Proxmox LXC x86_64
+    validations:
+      required: true
+
+  - type: input
+    id: docker-version
+    attributes:
+      label: Docker / Compose Version
+      placeholder: e.g. Docker 29.8.2, Docker Compose v2.40.0
+    validations:
+      required: true
+
+  - type: textarea
+    id: stack
+    attributes:
+      label: Other Services in the Stack (if applicable)
+      description: |
+        Which PostgreSQL and RabbitMQ images do you run, and did you change anything
+        in the database or RabbitMQ setup?
+      placeholder: |
+        postgres: postgres:14
+        rabbitmq: rabbitmq:3.13-management
+      render: yaml
+    validations:
+      required: false

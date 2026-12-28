@@ -1,0 +1,434 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# Turn an unpacked upstream UniFi OS Server root filesystem into the root
+# filesystem of the `mietzen/unifi-os` container image:
+#
+#   * point the console and the apps at an *external* PostgreSQL 14 server
+#   * keep UniFi Network's data (including the embedded MongoDB) in /var/lib/unifi
+#   * drop the embedded PostgreSQL *server*, RabbitMQ and Erlang
+#   * install our overlay (entrypoint, PostgreSQL shims, systemd stubs, ...)
+#
+# Every step asserts the state it expects, so a new upstream release makes the
+# build fail loudly instead of producing a subtly broken image.  The script is
+# re-runnable: steps that are already applied are skipped.
+#
+# Usage: patch.sh <rootfs> [overlay-dir]
+#   <rootfs>       directory holding the unpacked upstream root filesystem
+#   [overlay-dir]  directory with our own files (image/rootfs in the repo)
+#
+# Environment (required when [overlay-dir] is given):
+#   UOS_VERSION         upstream UOS version, e.g. 6.0.24
+#   FIRMWARE_PLATFORM   linux-x64 | linux-arm64
+set -Eeuo pipefail
+
+log() { printf '[patch] %s\n' "$*" >&2; }
+die() { printf '[patch] ERROR: %s\n' "$*" >&2; exit 1; }
+
+[ $# -ge 1 ] || die "usage: patch.sh <rootfs> [overlay-dir]"
+ROOTFS=${1%/}
+[ -d "$ROOTFS" ] || die "not a directory: $ROOTFS"
+ROOTFS=$(cd "$ROOTFS" && pwd)
+[ "$ROOTFS" != "/" ] || die "refusing to patch /"
+
+OVERLAY=${2:-}
+if [ -n "$OVERLAY" ]; then
+    [ -d "$OVERLAY" ] || die "not a directory: $OVERLAY"
+    OVERLAY=$(cd "$OVERLAY" && pwd)
+fi
+
+# --------------------------------------------------------------- helpers -----
+
+# Absolute path of a path inside the root filesystem.
+p() { printf '%s/%s' "$ROOTFS" "${1#/}"; }
+
+have() { [ -e "$(p "$1")" ] || [ -L "$(p "$1")" ]; }
+
+# Numeric uid/gid as defined *inside* the rootfs (the build host's user
+# database is irrelevant here).
+rootfs_uid() { awk -F: -v n="$1" '$1 == n { print $3; exit }' "$ROOTFS/etc/passwd"; }
+rootfs_gid() { awk -F: -v n="$1" '$1 == n { print $3; exit }' "$ROOTFS/etc/group"; }
+rootfs_owner() {
+    local user=$1 uid gid
+    uid=$(rootfs_uid "$user"); gid=$(rootfs_gid "$user")
+    [ -n "$uid" ] && [ -n "$gid" ] || die "user '$user' does not exist in the rootfs"
+    printf '%s:%s' "$uid" "$gid"
+}
+
+need_file() {
+    have "$1" || die "expected /${1#/} in the upstream rootfs"
+    [ -f "$(p "$1")" ] || die "expected /${1#/} to be a regular file"
+}
+
+need_dir() {
+    [ -d "$(p "$1")" ] || die "expected /${1#/} to be a directory"
+}
+
+need_gone() {
+    if have "$1"; then die "/${1#/} should have been removed"; fi
+}
+
+# Replace a line in a file and assert the replacement took effect.
+set_line() {
+    local file=$1 key=$2 value=$3
+    need_file "$file"
+    sed -i -E "s|^${key}=.*|${key}=${value}|" "$(p "$file")"
+    grep -qxF "${key}=${value}" "$(p "$file")" \
+        || die "failed to set ${key}=${value} in /${file#/}"
+}
+
+# ---------------------------------------------------------------------------
+# 0. Sanity: is this really the UniFi OS Server root filesystem?
+# ---------------------------------------------------------------------------
+for path in etc/os-release sbin/init root/uos-entrypoint.sh \
+            etc/default/unifi-core_advanced etc/default/unifi \
+            usr/lib/systemd/system/unifi-core.service usr/bin/mongod; do
+    have "$path" || die "/$path not found, this does not look like a UOS rootfs"
+done
+need_file /root/uos-entrypoint.sh
+need_file /usr/bin/mongod
+log "patching $ROOTFS"
+
+# ---------------------------------------------------------------------------
+# 1. Console discovery client must not talk to the Docker host
+#
+# /etc/default/unifi-core_advanced ships NODE_CONFIG with a discovery client
+# URL of http://host.docker.internal:11002, which only exists for Docker
+# Desktop.  Inside a plain bridge network the name does not resolve.
+# ---------------------------------------------------------------------------
+ADVANCED=/etc/default/unifi-core_advanced
+need_file "$ADVANCED"
+if grep -q 'host\.docker\.internal' "$(p "$ADVANCED")"; then
+    sed -i 's|host\.docker\.internal|localhost|g' "$(p "$ADVANCED")"
+fi
+if grep -q 'host\.docker\.internal' "$(p "$ADVANCED")"; then
+    die "failed to rewrite host.docker.internal in /$ADVANCED"
+fi
+grep -q 'NODE_CONFIG=' "$(p "$ADVANCED")" || die "NODE_CONFIG missing in /$ADVANCED"
+grep -q 'discoveryClientUrl' "$(p "$ADVANCED")" || die "discoveryClientUrl missing in /$ADVANCED"
+grep -q 'localhost:11002' "$(p "$ADVANCED")" || die "unexpected discovery client URL in /$ADVANCED"
+
+# ---------------------------------------------------------------------------
+# 2. UniFi Network data directory -> /var/lib/unifi
+#
+# Upstream keeps everything below /data/unifi and symlinks /usr/lib/unifi/data
+# there.  We use the conventional /var/lib/unifi so the volume layout matches
+# what people expect from a UniFi Network container, and because the embedded
+# MongoDB data directory lives inside it (/var/lib/unifi/db).
+# ---------------------------------------------------------------------------
+set_line /etc/default/unifi UNIFI_DATA_DIR /var/lib/unifi
+set_line /etc/default/unifi UNIFI_MONGODB_DATA_DIR /var/lib/unifi/db
+grep -qE '^UNIFI_MONGODB_LOG_DIR=' "$(p /etc/default/unifi)" || die "UNIFI_MONGODB_LOG_DIR missing in /etc/default/unifi"
+grep -qE '^UNIFI_MONGODB_RUN_DIR=' "$(p /etc/default/unifi)" || die "UNIFI_MONGODB_RUN_DIR missing in /etc/default/unifi"
+
+rm -rf "$(p /usr/lib/unifi/data)"
+ln -s /var/lib/unifi "$(p /usr/lib/unifi/data)"
+[ "$(readlink "$(p /usr/lib/unifi/data)")" = "/var/lib/unifi" ] \
+    || die "/usr/lib/unifi/data does not point at /var/lib/unifi"
+
+# The volume can not be created at run time if the symlink target is missing
+# from the image, so ship an empty, correctly owned directory.
+UNIFI_OWNER=$(rootfs_owner unifi)
+mkdir -p "$(p /var/lib/unifi)/db"
+chown "$UNIFI_OWNER" "$(p /var/lib/unifi)" "$(p /var/lib/unifi)/db"
+chmod 0755 "$(p /var/lib/unifi)" "$(p /var/lib/unifi)/db"
+
+# unifi.service already reads the per-install overrides from the volume.
+grep -q '^EnvironmentFile=-/var/lib/unifi/env-overrides' \
+    "$(p /usr/lib/systemd/system/unifi.service)" \
+    || die "unifi.service no longer reads /var/lib/unifi/env-overrides"
+
+# ---------------------------------------------------------------------------
+# 3. Drop the embedded PostgreSQL *server*, RabbitMQ and Erlang
+#
+# Those services are external containers now.  The PostgreSQL 14 client
+# programs and the embedded MongoDB stay.
+#
+# The payload carries two PostgreSQL majors: the 14 the UOS apps talk to and
+# the embedded server (16 in 6.0.24).  The embedded one is derived from the
+# payload instead of being hardcoded, so a re-release or the arm64 build with a
+# different server major still builds.  14 is the version we target (PG15+
+# breaks UniFi Network) and is asserted at the end.
+# ---------------------------------------------------------------------------
+PG_TARGET_MAJOR=14
+[ -d "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}")" ] \
+    || die "the payload has no PostgreSQL ${PG_TARGET_MAJOR}, refusing to guess the client version"
+
+embedded_pg=
+for dir in "$(p /usr/lib/postgresql)"/*; do
+    [ -d "$dir" ] || continue
+    major=${dir##*/}
+    [ "$major" = "$PG_TARGET_MAJOR" ] && continue
+    [ -z "$embedded_pg" ] || die "more than one embedded PostgreSQL version: $embedded_pg and $major"
+    embedded_pg=$major
+done
+if [ -z "$embedded_pg" ]; then
+    # Nothing to delete: either this tree was patched before (the getty mask of
+    # step 3 is written in both modes, so it is a reliable marker whether or
+    # not an overlay was used), or the payload ships no embedded server at all.
+    # The "only $PG_TARGET_MAJOR is left" assertion below still applies.
+    [ -L "$(p /etc/systemd/system/getty@tty1.service)" ] \
+        || die "no embedded PostgreSQL server found in /usr/lib/postgresql and no trace of an earlier patch run - is this really a UniFi OS Server payload?"
+    log "no embedded PostgreSQL server left, nothing to delete"
+else
+    log "embedded PostgreSQL server: $embedded_pg (keeping $PG_TARGET_MAJOR clients)"
+fi
+
+for path in usr/lib/rabbitmq usr/lib/erlang etc/rabbitmq var/lib/rabbitmq; do
+    rm -rf "$(p "$path")"
+    need_gone "$path"
+done
+if [ -n "$embedded_pg" ]; then
+    for path in "usr/lib/postgresql/${embedded_pg}" "usr/share/postgresql/${embedded_pg}"; do
+        rm -rf "$(p "$path")"
+        need_gone "$path"
+    done
+fi
+for bin in "$ROOTFS"/usr/sbin/rabbitmq* \
+           "$ROOTFS"/usr/sbin/uos-rabbitmq-gen-certs-wrapper \
+           "$ROOTFS"/usr/bin/epmd; do
+    [ -e "$bin" ] || [ -L "$bin" ] || continue
+    rm -f "$bin"
+    [ ! -e "$bin" ] || die "failed to remove $bin"
+done
+
+# Their unit files, drop-ins and enablement links.  The units are replaced by
+# the stubs in the overlay below.
+rm -rf "$(p /usr/lib/systemd/system/rabbitmq-server.service.d)" \
+       "$(p /etc/systemd/system/rabbitmq-server.service.d)" \
+       "$(p /usr/lib/systemd/system/epmd.service.d)"
+rm -f "$(p /usr/lib/systemd/system/epmd.service)" \
+      "$(p /usr/lib/systemd/system/epmd.socket)" \
+      "$(p /etc/systemd/system/multi-user.target.wants/epmd.service)" \
+      "$(p /etc/systemd/system/sockets.target.wants/epmd.socket)" \
+      "$(p /var/lib/systemd/deb-systemd-helper-enabled)/multi-user.target.wants/epmd.service" \
+      "$(p /var/lib/systemd/deb-systemd-helper-enabled)/sockets.target.wants/epmd.socket" \
+      "$(p /var/lib/systemd/deb-systemd-helper-enabled)/epmd.socket.dsh-also" \
+      "$(p /var/lib/systemd/deb-systemd-helper-enabled)/epmd.service.dsh-also"
+
+# No local PostgreSQL clusters were shipped, make sure it stays that way and
+# that nothing can create one later.
+if [ -d "$(p /etc/postgresql)" ] && [ -n "$(ls -A "$(p /etc/postgresql)")" ]; then
+    die "/etc/postgresql is not empty, refusing to guess which cluster to drop"
+fi
+# /sbin is a symlink to usr/sbin, both spellings are the same file.
+rm -f "$(p /sbin/pg-cluster-setup)" "$(p /sbin/pg-cluster-upgrade)"
+need_gone /usr/sbin/pg-cluster-setup
+need_gone /usr/sbin/pg-cluster-upgrade
+
+# Without a server the (empty) cluster config directory is dead weight and
+# would only give pg_lsclusters/pg_conftool something to trip over.  The empty
+# /var/lib/postgresql stays: it is the postgres role's home directory from
+# /etc/passwd, not cluster state.
+rmdir "$(p /etc/postgresql)" 2>/dev/null || true
+
+# The PostgreSQL 14 *server* goes as well - UOS keeps the client programs in
+# the same directory and the server would let a migrated volume be upgraded to
+# a version UniFi Network can not use.
+PG_SERVER_BINS="postgres postmaster initdb pg_ctl pg_upgrade pg_resetwal
+                pg_checksums pg_controldata pg_rewind pg_basebackup pg_receivewal
+                pg_recvlogical pg_waldump pg_verifybackup pg_amcheck pg_test_fsync
+                pg_test_timing pgbench clusterdb reindexdb vacuumdb vacuumlo
+                oid2name pg_archivecleanup"
+for bin in $PG_SERVER_BINS; do
+    rm -f "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin")"
+    need_gone "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin"
+done
+
+# The PostgreSQL 14 client programs are what our shims wrap (plus pg_isready
+# for the start-up probe, pg_dumpall for console dumps and pg_config).
+PG_CLIENT_BINS="psql createdb createuser dropdb dropuser pg_dump pg_restore
+                pg_isready pg_dumpall pg_config"
+for bin in $PG_CLIENT_BINS; do
+    [ -x "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin")" ] \
+        || die "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin missing, PostgreSQL ${PG_TARGET_MAJOR} client tools are required"
+done
+for bin in psql createdb createuser dropdb dropuser pg_dump pg_restore; do
+    [ -e "$(p "/usr/bin/$bin")" ] || die "/usr/bin/$bin missing"
+done
+
+# /usr/bin carries one pg_wrapper symlink per client program.  Every one whose
+# program was deleted above would only print "pg_wrapper: <name> was not found
+# in /usr/lib/postgresql/14/bin", so prune everything that is not part of the
+# set we keep.  The cluster management programs go as well: there is no local
+# cluster to create, upgrade or control.
+PG_KEEP_CLIENTS="psql createdb createuser dropdb dropuser pg_dump pg_restore pg_isready pg_dumpall"
+PG_PRUNED_CLIENTS="pg_basebackup pg_receivewal pg_receivexlog pg_recvlogical
+                   pg_archivecleanup pgbench clusterdb reindexdb vacuumdb vacuumlo
+                   createlang droplang"
+for entry in "$(p /usr/bin)"/*; do
+    [ -L "$entry" ] || continue
+    case $(readlink "$entry") in
+        *pg_wrapper) ;;
+        *) continue ;;
+    esac
+    name=${entry##*/}
+    case " $PG_KEEP_CLIENTS " in
+        *" $name "*) continue ;;
+    esac
+    rm -f "$entry"
+    if [ -e "$entry" ] || [ -L "$entry" ]; then die "failed to remove /usr/bin/$name"; fi
+done
+for bin in $PG_PRUNED_CLIENTS; do
+    need_gone "/usr/bin/$bin"
+done
+for bin in pg_ctlcluster pg_createcluster pg_upgradecluster; do
+    rm -f "$(p "/usr/bin/$bin")"
+    need_gone "/usr/bin/$bin"
+done
+for bin in $PG_KEEP_CLIENTS pg_config; do
+    [ -e "$(p "/usr/bin/$bin")" ] || die "/usr/bin/$bin was removed but is still needed"
+done
+for entry in "$(p /usr/bin)"/*; do
+    [ -L "$entry" ] || continue
+    case $(readlink "$entry") in
+        *pg_wrapper)
+            case " $PG_KEEP_CLIENTS " in
+                *" ${entry##*/} "*) ;;
+                *) die "/usr/bin/${entry##*/} still points at pg_wrapper but its program is gone" ;;
+            esac
+            ;;
+    esac
+done
+need_file /usr/bin/mongod
+
+# getty is wanted by the upstream image; a container has no console.
+ln -sfn /dev/null "$(p /etc/systemd/system/getty@tty1.service)"
+
+# ---------------------------------------------------------------------------
+# 4. timedatectl: answer the NTP questions, forward everything else
+#
+# unifi-core polls `timedatectl show --property=NTPSynchronized` and refuses
+# logins while it reports "no".  A container has no NTP daemon of its own.
+# The real binary is kept as /usr/bin/timedatectl.real, the wrapper itself
+# comes from the overlay.
+# ---------------------------------------------------------------------------
+REAL_TIMEDATECTL=/usr/bin/timedatectl.real
+if have /usr/bin/timedatectl && \
+   ! grep -q 'UOS_DOCKER_TIMEDATECTL_WRAPPER' "$(p /usr/bin/timedatectl)"; then
+    mv -f "$(p /usr/bin/timedatectl)" "$(p "$REAL_TIMEDATECTL")"
+fi
+[ -x "$(p "$REAL_TIMEDATECTL")" ] || die "/$REAL_TIMEDATECTL missing"
+
+# ---------------------------------------------------------------------------
+# 5. Overlay: our own files
+# ---------------------------------------------------------------------------
+STUB_UNITS="postgresql.service postgresql@14-main.service postgresql@14-apps.service
+            postgresql-cluster@14-main.service postgresql-cluster@14-apps.service
+            postgresql-cluster-14-main-upgrade.service rabbitmq-server.service"
+
+if [ -n "$OVERLAY" ]; then
+    : "${UOS_VERSION:?UOS_VERSION is required to patch an overlay}"
+    : "${FIRMWARE_PLATFORM:?FIRMWARE_PLATFORM is required to patch an overlay}"
+    case $FIRMWARE_PLATFORM in
+        linux-x64|linux-arm64) ;;
+        *) die "FIRMWARE_PLATFORM must be linux-x64 or linux-arm64, got '$FIRMWARE_PLATFORM'" ;;
+    esac
+
+    log "installing overlay from $OVERLAY"
+    cp -a "$OVERLAY/." "$ROOTFS/"
+
+    # Scripts
+    for f in usr/local/bin/uos-entrypoint usr/local/bin/pg-wrapper usr/bin/timedatectl; do
+        need_file "$f"
+        chown 0:0 "$(p "$f")"
+        chmod 0755 "$(p "$f")"
+    done
+
+    # PostgreSQL shims: one implementation, seven names.
+    for name in psql createdb createuser dropdb dropuser pg_dump pg_restore; do
+        ln -sfn pg-wrapper "$(p "/usr/local/bin/$name")"
+        [ "$(readlink "$(p "/usr/local/bin/$name")")" = "pg-wrapper" ] \
+            || die "/usr/local/bin/$name is not a symlink to pg-wrapper"
+    done
+
+    # sudoers drop-in (sudo refuses anything world readable)
+    chown 0:0 "$(p /etc/sudoers.d/90-uos-postgres)"
+    chmod 0440 "$(p /etc/sudoers.d/90-uos-postgres)"
+
+    # systemd stubs
+    for unit in $STUB_UNITS; do
+        need_file "etc/systemd/system/$unit"
+        chown 0:0 "$(p "etc/systemd/system/$unit")"
+        chmod 0644 "$(p "etc/systemd/system/$unit")"
+    done
+
+    # Build metadata read by our entrypoint.  Kept free of secrets, it only
+    # carries the identity that upstream's entrypoint expects in the
+    # environment.
+    APP_MODEL=${APP_MODEL:-UOSSERVER}
+    PRODUCT_NAME=${PRODUCT_NAME:-UniFi OS Server}
+    cat >"$(p /etc/uos-docker.env)" <<EOF
+# Generated by image/patch.sh at image build time.
+FIRMWARE_PLATFORM=${FIRMWARE_PLATFORM}
+APP_VERSION=${UOS_VERSION}
+APP_MODEL=${APP_MODEL}
+PRODUCT_NAME="${PRODUCT_NAME}"
+EOF
+    chown 0:0 "$(p /etc/uos-docker.env)"
+    chmod 0644 "$(p /etc/uos-docker.env)"
+else
+    log "no overlay given, only upstream patches applied"
+fi
+
+# ---------------------------------------------------------------------------
+# 6. Final verification
+# ---------------------------------------------------------------------------
+if [ -n "$OVERLAY" ]; then
+    for unit in $STUB_UNITS; do
+        need_file "etc/systemd/system/$unit"
+    done
+    need_file /usr/local/bin/uos-entrypoint
+    need_file /usr/local/bin/pg-wrapper
+    for name in psql createdb createuser dropdb dropuser pg_dump pg_restore; do
+        [ -L "$(p "/usr/local/bin/$name")" ] || die "/usr/local/bin/$name missing"
+    done
+    need_file /etc/sudoers.d/90-uos-postgres
+    need_file /etc/uos-docker.env
+    grep -q 'UOS_DOCKER_TIMEDATECTL_WRAPPER' "$(p /usr/bin/timedatectl)" \
+        || die "/usr/bin/timedatectl is not our wrapper"
+    grep -q '^FIRMWARE_PLATFORM=' "$(p /etc/uos-docker.env)" \
+        || die "/etc/uos-docker.env has no FIRMWARE_PLATFORM"
+fi
+
+# Things that must be gone and things that must have survived.
+# Only the PostgreSQL we target may be left, in both trees.
+[ "$(ls "$(p /usr/lib/postgresql)")" = "$PG_TARGET_MAJOR" ] \
+    || die "unexpected PostgreSQL versions left in /usr/lib/postgresql: $(ls "$(p /usr/lib/postgresql)" | tr '\n' ' ')"
+for dir in "$(p /usr/share/postgresql)"/*/; do
+    [ -d "$dir" ] || continue
+    maj=${dir%/}; maj=${maj##*/}
+    case $maj in
+        "$PG_TARGET_MAJOR") continue ;;
+        [0-9]*) die "unexpected PostgreSQL version left in /usr/share/postgresql: $maj" ;;
+        *) continue ;;   # not a version directory (uos-server-conf.d, ...)
+    esac
+done
+for bin in $PG_SERVER_BINS; do
+    need_gone "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin"
+done
+need_gone /usr/sbin/pg-cluster-setup
+need_gone /usr/sbin/pg-cluster-upgrade
+need_gone /usr/lib/erlang
+need_gone /usr/lib/rabbitmq
+need_gone /etc/rabbitmq
+need_gone /var/lib/rabbitmq
+need_gone /usr/bin/epmd
+need_gone /usr/lib/systemd/system/epmd.service
+need_gone /etc/systemd/system/multi-user.target.wants/epmd.service
+need_file /usr/bin/mongod
+for bin in $PG_CLIENT_BINS; do
+    need_file "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin"
+done
+for bin in $PG_PRUNED_CLIENTS pg_ctlcluster pg_createcluster pg_upgradecluster; do
+    need_gone "/usr/bin/$bin"
+done
+for bin in $PG_KEEP_CLIENTS; do
+    [ -L "$(p "/usr/bin/$bin")" ] || die "/usr/bin/$bin is not a pg_wrapper symlink any more"
+done
+[ -e "$(p /usr/bin/psql)" ] || die "/usr/bin/psql missing"
+[ -L "$(p /etc/systemd/system/getty@tty1.service)" ] || die "getty@tty1.service is not masked"
+[ "$(readlink "$(p /usr/lib/unifi/data)")" = "/var/lib/unifi" ] \
+    || die "/usr/lib/unifi/data does not point at /var/lib/unifi"
+
+log "all patches applied and verified"

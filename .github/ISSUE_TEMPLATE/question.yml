@@ -1,0 +1,68 @@
+name: "General Question / Help"
+description: Ask about usage, configuration, or behavior you don't understand
+title: "[Question] "
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have a question about `mietzen/unifi-os`? You're in the right place!
+        Please provide as much detail as possible so we can help you effectively.
+
+        **Never paste passwords, tokens or the contents of your `.env` file.**
+
+  - type: dropdown
+    id: usage-method
+    attributes:
+      label: How are you running the image?
+      options:
+        - Docker Compose (docker-compose.yml from this repo)
+        - Docker Compose (own stack)
+        - Docker run
+        - Podman
+        - Not running it yet, just asking
+    validations:
+      required: true
+
+  - type: textarea
+    id: question-details
+    attributes:
+      label: What's your question?
+      description: Describe what you're trying to achieve, and what you're unsure about.
+      placeholder: |
+        I'm trying to restore a UniFi Network backup into the external PostgreSQL
+        container, but I'm not sure which password the console expects.
+    validations:
+      required: true
+
+  - type: textarea
+    id: execution-details
+    attributes:
+      label: Execution Setup
+      description: |
+        Relevant parts of your `docker-compose.yml` or your `docker run` command.
+        Replace every password with `<redacted>`.
+      placeholder: |
+        services:
+          unifi-os:
+            image: mietzen/unifi-os:latest
+            ...
+      render: yaml
+    validations:
+      required: false
+
+  - type: input
+    id: image-version
+    attributes:
+      label: Image Version
+      placeholder: e.g. mietzen/unifi-os:6.0.24 or latest
+    validations:
+      required: false
+
+  - type: input
+    id: host-os-arch
+    attributes:
+      label: Host Operating System and Architecture
+      placeholder: e.g. Debian 13 x86_64 / Ubuntu 24.04 arm64
+    validations:
+      required: false

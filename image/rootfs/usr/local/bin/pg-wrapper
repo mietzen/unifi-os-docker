@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# PostgreSQL client shim for UniFi OS Server running against an external
+# PostgreSQL 14 server.
+#
+# UOS ships its own PostgreSQL server and its scripts assume a local cluster:
+# they pass `-p 5432`, rely on peer authentication and never supply a password.
+# The very same scripts are reused here, so this shim
+#
+#   * forces the connection to $PGHOST:$PGPORT (appended last, so it wins over
+#     whatever the caller passed),
+#   * never lets a client prompt for a password (there is no terminal),
+#   * looks the password up in /data/postgres-roles, which the entrypoint
+#     writes for every UOS role - keyed by the role the call authenticates as,
+#     which is -U when given, else $PGUSER, else the operating system user
+#     (the superuser calls run as `sudo -u postgres` and pass no -U at all),
+#   * turns `dropuser` into a no-op: the console restore drops and recreates
+#     every role without a password, which would lock all services out of the
+#     external server.
+#
+# It is installed as pg-wrapper and symlinked as psql, createdb, createuser,
+# dropdb, dropuser, pg_dump and pg_restore.
+set -uo pipefail
+
+ROLES_FILE=${UOS_POSTGRES_ROLES_FILE:-/data/postgres-roles}
+
+name=${0##*/}
+real="/usr/bin/${name}"
+
+if [ ! -x "$real" ]; then
+    printf 'pg-wrapper: %s not found\n' "$real" >&2
+    exit 127
+fi
+
+# A console restore drops all roles and recreates them afterwards.  Against an
+# external server that would remove every service's credentials, so we keep
+# the roles and report success.
+if [ "$name" = dropuser ]; then
+    printf 'pg-wrapper: ignoring dropuser %s (roles are managed outside the container)\n' "$*" >&2
+    exit 0
+fi
+
+# Password of a role as written by the entrypoint: "<role> <password>".
+role_password() {
+    local role=$1 pw
+    [ -r "$ROLES_FILE" ] || return 0
+    pw=$(awk -v r="$role" '$1 == r { print $2; exit }' "$ROLES_FILE" 2>/dev/null)
+    printf '%s' "$pw"
+}
+
+# Which role does this call authenticate as?
+role=''
+prev_is_user=0
+for arg in "$@"; do
+    if [ "$prev_is_user" = 1 ]; then
+        role=$arg
+        prev_is_user=0
+        continue
+    fi
+    case $arg in
+        -U|--username) prev_is_user=1 ;;
+        --username=*)  role=${arg#*=} ;;
+        -U?*)          role=${arg#-U} ;;
+    esac
+done
+
+password=''
+if [ -n "$role" ]; then
+    password=$(role_password "$role")
+fi
+if [ -z "$password" ]; then
+    # No usable -U.  libpq then connects as $PGUSER, and as the operating
+    # system user when that is unset - which is exactly what UOS' superuser
+    # calls rely on: `sudo -u postgres createuser ...` drops PGUSER, so the
+    # effective role is "postgres" and it needs the superuser password, not the
+    # shared one that the container exports in PGPASSWORD.
+    effective=${PGUSER:-$(id -un 2>/dev/null || true)}
+    if [ -n "$effective" ]; then
+        password=$(role_password "$effective")
+    fi
+fi
+# Nothing known for that role: keep whatever the caller provided (the client
+# then fails without prompting, which is what the UOS scripts tolerate).
+[ -n "$password" ] || password=${PGPASSWORD:-}
+
+PGHOST=${PGHOST:-postgres}
+PGPORT=${PGPORT:-5432}
+export PGHOST PGPORT
+if [ -n "$password" ]; then
+    export PGPASSWORD="$password"
+fi
+
+# Appended after the caller's arguments: for the PostgreSQL client tools the
+# last occurrence of an option wins.
+exec "$real" "$@" --host "$PGHOST" --port "$PGPORT" --no-password

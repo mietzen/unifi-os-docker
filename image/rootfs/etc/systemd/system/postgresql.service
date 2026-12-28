@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: MIT
+#
+# PostgreSQL runs in its own container now (external server).  UOS units still
+# require/order themselves after the PostgreSQL units, so they are kept as
+# successful no-ops and the ordering graph stays intact.
+[Unit]
+Description=PostgreSQL RDBMS (external server)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+ExecReload=/bin/true
+RemainAfterExit=yes

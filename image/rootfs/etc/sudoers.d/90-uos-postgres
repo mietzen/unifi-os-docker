@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MIT
+#
+# PostgreSQL runs in an external container, so the connection parameters have
+# to survive sudo and the client shims in /usr/local/bin have to win over the
+# Debian pg_wrapper in /usr/bin: UOS calls the client tools through sudo with a
+# plain command name (e.g. `sudo -E -n pg_dump ...`), which sudo resolves along
+# secure_path (/etc/sudoers already starts it with /usr/local/sbin:/usr/local/bin).
+Defaults	env_keep += "PGHOST PGPORT PGPASSWORD"
+
+# The unifi-core start-up hook creates its role and database as the postgres
+# role, and its backup/restore code dumps and restores as root with the
+# environment preserved.  Allow exactly our shims, nothing else.
+Cmnd_Alias UOS_PG_SHIMS = /usr/local/bin/psql, /usr/local/bin/createdb, \
+                          /usr/local/bin/createuser, /usr/local/bin/dropdb, \
+                          /usr/local/bin/dropuser, /usr/local/bin/pg_dump, \
+                          /usr/local/bin/pg_restore
+unifi-core ALL=(postgres) NOPASSWD: UOS_PG_SHIMS
+unifi-core ALL=(root) SETENV: NOPASSWD: UOS_PG_SHIMS

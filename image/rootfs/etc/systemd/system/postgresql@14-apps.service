@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+#
+# Stub for the upstream `postgresql@14-apps` cluster.  The real server is the
+# external PostgreSQL 14 container.
+[Unit]
+Description=PostgreSQL Cluster 14/apps (external server)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes

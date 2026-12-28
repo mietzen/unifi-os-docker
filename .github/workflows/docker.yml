@@ -1,0 +1,261 @@
+name: Docker
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  Setup:
+    if: |
+      github.event_name == 'release' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action != 'closed') ||
+      (github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.user.login == 'dependabot[bot]' && contains(github.event.pull_request.labels.*.name, 'docker'))
+    runs-on: ubuntu-26.04
+    outputs:
+      version: ${{ steps.set-matrix.outputs.version }}
+      should_push: ${{ steps.set-matrix.outputs.should_push }}
+      build_matrix: ${{ steps.set-matrix.outputs.build_matrix }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+    - name: Setup Matrix-Jobs
+      id: set-matrix
+      env:
+        EVENT_NAME: ${{ github.event_name }}
+        PR_ACTION: ${{ github.event.action }}
+        REF_NAME: ${{ github.ref_name }}
+        DOCKER_USER: ${{ vars.DOCKER_HUB_USERNAME }}
+      run: |
+        set -euo pipefail
+        # The Docker tag version is the UniFi OS Server version pinned in uos-version.env.
+        set -a
+        . ./uos-version.env
+        set +a
+        if [[ -z "${UOS_VERSION:-}" ]]; then
+          echo "::error file=uos-version.env::UOS_VERSION is not set"
+          exit 1
+        fi
+
+        SHOULD_PUSH="false"
+        case "${EVENT_NAME}" in
+          release)
+            SHOULD_PUSH="true"
+            if [[ ! "${REF_NAME}" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+              echo "::error::Invalid release tag: ${REF_NAME}"
+              exit 1
+            fi
+            if [[ "${REF_NAME#v}" != "${UOS_VERSION}" ]]; then
+              echo "::error::Release tag ${REF_NAME} does not match uos-version.env (UOS_VERSION=${UOS_VERSION})"
+              exit 1
+            fi
+            ;;
+          workflow_dispatch)
+            SHOULD_PUSH="true"
+            ;;
+          pull_request)
+            if [[ "${PR_ACTION}" == 'closed' ]]; then
+              SHOULD_PUSH="true"
+            fi
+            ;;
+        esac
+
+        if [[ "${SHOULD_PUSH}" == 'true' && -z "${DOCKER_USER}" ]]; then
+          echo "::error::Repository variable DOCKER_HUB_USERNAME is not set, refusing to push images tagged user/unifi-os"
+          exit 1
+        fi
+
+        echo "version=${UOS_VERSION}" >> $GITHUB_OUTPUT
+        echo "should_push=${SHOULD_PUSH}" >> $GITHUB_OUTPUT
+        {
+          echo "build_matrix<<EOF"
+          cat .github/platforms.json
+          echo "EOF"
+        } >> $GITHUB_OUTPUT
+
+  Build:
+    runs-on: ${{ matrix.platforms.runner }}
+    needs: Setup
+    strategy:
+      fail-fast: false
+      matrix:
+        ${{ insert }}: ${{ fromJson(needs.Setup.outputs.build_matrix) }}
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+
+    - name: Build
+      env:
+        DOCKER_USER: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        BUILD_NR: ${{ github.run_number }}
+        PLATFORM: ${{ matrix.platforms.platform }}
+        VERSION: ${{ needs.Setup.outputs.version }}
+      run: |
+        set -euo pipefail
+        ARCH=$(echo "${PLATFORM}" | awk -F  "/" '{print $2$3}')
+        set -a
+        . ./uos-version.env
+        set +a
+        # The Dockerfile picks the installer for its TARGETARCH from these.
+        for value in "${UOS_INSTALLER_URL_AMD64:-}" "${UOS_INSTALLER_SHA256_AMD64:-}" \
+                     "${UOS_INSTALLER_URL_ARM64:-}" "${UOS_INSTALLER_SHA256_ARM64:-}"; do
+          if [[ -z "${value}" ]]; then
+            echo "::error file=uos-version.env::installer URL or SHA256 is missing"
+            exit 1
+          fi
+        done
+        echo ""
+        echo "============================================================="
+        echo "Building: ${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}"
+        echo "============================================================="
+        echo ""
+        docker buildx build \
+          --tag "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" \
+          --platform ${PLATFORM} \
+          --build-arg UOS_VERSION="${VERSION}" \
+          --build-arg UOS_INSTALLER_URL_AMD64="${UOS_INSTALLER_URL_AMD64}" \
+          --build-arg UOS_INSTALLER_SHA256_AMD64="${UOS_INSTALLER_SHA256_AMD64}" \
+          --build-arg UOS_INSTALLER_URL_ARM64="${UOS_INSTALLER_URL_ARM64}" \
+          --build-arg UOS_INSTALLER_SHA256_ARM64="${UOS_INSTALLER_SHA256_ARM64}" \
+          --load \
+          -f ./Dockerfile .
+
+    - name: Test
+      env:
+        DOCKER_USER: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        BUILD_NR: ${{ github.run_number }}
+        PLATFORM: ${{ matrix.platforms.platform }}
+        VERSION: ${{ needs.Setup.outputs.version }}
+        CI_DEBUG_MODE: ${{ runner.debug }}
+      run: |
+        set -euo pipefail
+        ARCH=$(echo "${PLATFORM}" | awk -F  "/" '{print $2$3}')
+        case "${ARCH}" in
+          amd64) UOS_PLATFORM='linux-x64' ;;
+          arm64) UOS_PLATFORM='linux-arm64' ;;
+          *)
+            echo "::error::Unsupported platform: ${PLATFORM}"
+            exit 1
+            ;;
+        esac
+        echo ""
+        echo "============================================================="
+        echo "Testing: ${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}"
+        echo "============================================================="
+        echo ""
+        ./scripts/smoke-test.sh "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" "${UOS_PLATFORM}" "${VERSION}"
+
+    - name: Login to Docker Hub
+      if: needs.Setup.outputs.should_push == 'true'
+      uses: docker/login-action@v4
+      with:
+        username: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        password: ${{ secrets.DOCKER_HUB_DEPLOY_KEY }}
+
+    - name: Push Images
+      if: needs.Setup.outputs.should_push == 'true'
+      env:
+        DOCKER_USER: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        BUILD_NR: ${{ github.run_number }}
+        PLATFORM: ${{ matrix.platforms.platform }}
+        VERSION: ${{ needs.Setup.outputs.version }}
+      run: |
+        set -euo pipefail
+        ARCH=$(echo "${PLATFORM}" | awk -F  "/" '{print $2$3}')
+        echo ""
+        echo "============================================================="
+        echo "Pushing: ${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}"
+        echo "============================================================="
+        echo ""
+        docker tag "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}"
+        docker tag "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" "${DOCKER_USER}/unifi-os:${ARCH}"
+        docker push "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}"
+        docker push "${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}"
+        docker push "${DOCKER_USER}/unifi-os:${ARCH}"
+
+  Shared-Manifest:
+    if: needs.Setup.outputs.should_push == 'true'
+    runs-on: ubuntu-26.04
+    needs:
+      - Build
+      - Setup
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Login to Docker Hub
+      uses: docker/login-action@v4
+      with:
+        username: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        password: ${{ secrets.DOCKER_HUB_DEPLOY_KEY }}
+
+    - name: Create and push shared manifest
+      env:
+        DOCKER_USER: ${{ vars.DOCKER_HUB_USERNAME || 'user' }}
+        BUILD_NR: ${{ github.run_number }}
+        VERSION: ${{ needs.Setup.outputs.version }}
+      run: |
+        set -euo pipefail
+        echo ""
+        echo "============================================================="
+        echo "Pushing shared manifest: ${DOCKER_USER}/unifi-os:${VERSION}"
+        echo "============================================================="
+        echo ""
+        echo "#!/bin/bash" > push-shared-tags.sh
+        echo -n "docker manifest create --amend ${DOCKER_USER}/unifi-os:${VERSION}" >> push-shared-tags.sh
+        while read -r PLATFORM; do
+          ARCH=$(echo "${PLATFORM}" | awk -F  "/" '{print $2$3}')
+          echo -n " ${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" >> push-shared-tags.sh
+        done <<< "$(cat .github/platforms.json | jq -r '.platforms[] | .platform')"
+        echo "" >> push-shared-tags.sh
+        echo -n "docker manifest create --amend ${DOCKER_USER}/unifi-os:latest" >> push-shared-tags.sh
+        while read -r PLATFORM; do
+          ARCH=$(echo "${PLATFORM}" | awk -F  "/" '{print $2$3}')
+          echo -n " ${DOCKER_USER}/unifi-os:${VERSION}-${ARCH}-${BUILD_NR}" >> push-shared-tags.sh
+        done <<< "$(cat .github/platforms.json | jq -r '.platforms[] | .platform')"
+        echo "" >> push-shared-tags.sh
+        echo "docker manifest push ${DOCKER_USER}/unifi-os:${VERSION}" >> push-shared-tags.sh
+        echo "docker manifest push ${DOCKER_USER}/unifi-os:latest" >> push-shared-tags.sh
+        cat push-shared-tags.sh
+        chmod +x ./push-shared-tags.sh
+        ./push-shared-tags.sh
+
+  Check-Build:
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    needs:
+      - Setup
+      - Build
+      - Shared-Manifest
+    steps:
+      - run: |
+          setup="${{ needs.Setup.result }}"
+          result="${{ needs.Build.result }}"
+          manifest="${{ needs.Shared-Manifest.result }}"
+          if [[ "${setup}" != "success" ]]; then
+            echo "::error::Setup failed (${setup})"
+            exit 1
+          fi
+          if [[ ($result == "success" || $result == "skipped") && ($manifest == "success" || $manifest == "skipped") ]]; then
+            exit 0
+          else
+            exit 1
+          fi

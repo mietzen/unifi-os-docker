@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+#
+# Stub for the upstream `postgresql@14-main` cluster, which lived in /data.
+# The real server is the external PostgreSQL 14 container.
+[Unit]
+Description=PostgreSQL Cluster 14/main (external server)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes

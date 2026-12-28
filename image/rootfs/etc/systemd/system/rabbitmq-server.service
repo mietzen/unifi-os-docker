@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: MIT
+#
+# RabbitMQ runs in its own container now (external broker).  unifi.service
+# orders itself after rabbitmq-server.service, so keep a successful no-op.
+[Unit]
+Description=RabbitMQ Messaging Server (external broker)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes

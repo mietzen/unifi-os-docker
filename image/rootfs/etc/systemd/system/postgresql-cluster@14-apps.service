@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: MIT
+#
+# Upstream runs /sbin/pg-cluster-setup here to create the local cluster.  There
+# is no local cluster any more, so this is a no-op.
+[Unit]
+Description=PostgreSQL initial setup (14/apps, external server)
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes

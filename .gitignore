@@ -1,0 +1,12 @@
+# Local compose state (bind mounts, generated secrets)
+.env
+data/
+
+# Build artefacts written by CI
+push-shared-tags.sh
+
+# Editors / OS
+.DS_Store
+.vscode
+.idea
+*.swp

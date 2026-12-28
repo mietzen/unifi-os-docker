@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+#
+# Upstream runs /sbin/pg-cluster-upgrade here (pulled in by the Requires= of
+# /usr/lib/systemd/system/postgresql-cluster@14-main.service.d/cluster-upgrade.conf)
+# to upgrade a pre-6.0 volume to a newer PostgreSQL major.  The cluster lives in
+# the external postgres container now and the local server binaries are gone, so
+# this has to be a no-op - and it must not be masked, the drop-in requires it.
+[Unit]
+Description=PostgreSQL 14/main cluster upgrade (external server)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes
