@@ -39,12 +39,20 @@ image reproducible and its data independently backup-able.
   replaces an embedded service the split-container design removed, so upstream's `Wants=`
   links still resolve.
 
+- **masked unit**: a unit symlinked to `/dev/null` so systemd can never start it —
+  `getty@tty1` plus the units a container cannot use (`snmpd`, `smartmontools`,
+  `networkd-dispatcher`, `apt-daily*`, `dpkg-db-backup*`, `fstrim*`), with the `*.wants`
+  links that pulled them in removed. Masking them is hygiene; what lets the image run
+  without `privileged` or any capability is the disabled tmpfs mount in
+  `unifi-network-service-helper`.
+  _Avoid_: disabled unit, deleted unit
+
 - **entrypoint chain**: our `/usr/local/bin/uos-entrypoint` renders the external service
   configuration and then execs upstream's `/root/uos-entrypoint.sh`, which execs
   `/sbin/init`.
 
 - **smoke test**: `scripts/smoke-test.sh`, the CI check of every build. It asserts the
   container interface (entrypoint chain, pinned platform, PostgreSQL 14 client, stub
-  units, removed servers) without starting any backing service. Distinct from the manual
-  end-to-end boot test with real PostgreSQL and RabbitMQ containers.
+  units, masked units, removed servers) without starting any backing service. Distinct from
+  the manual end-to-end boot test with real PostgreSQL and RabbitMQ containers.
   _Avoid_: integration test, e2e test

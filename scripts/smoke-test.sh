@@ -4,9 +4,12 @@
 #
 # Verifies the container interface the image has to provide: the entrypoint
 # chain, the baked-in firmware platform, the PostgreSQL 14 client tools, the
-# stub systemd units that replace the embedded PostgreSQL/RabbitMQ servers and
-# the removal of those servers. No containers besides the image under test are
-# started, so it runs on every CI build without any backing services.
+# stub systemd units that replace the embedded PostgreSQL/RabbitMQ servers, the
+# removal of those servers, the disabled tmpfs mount in the Network helper (that
+# is what lets the image run without privileged or any capability) and the
+# masking of the units a container cannot use. No containers besides the image
+# under test are started, so it runs on every CI build without any backing
+# services.
 #
 # Usage: scripts/smoke-test.sh <image> <uos-platform> <uos-version>
 #   e.g. scripts/smoke-test.sh mietzen/unifi-os:6.0.24-amd64-1 linux-x64 6.0.24
@@ -166,6 +169,49 @@ if [ -x /usr/bin/timedatectl.real ] && [ -x /usr/bin/timedatectl ]; then
   ok 'timedatectl wrapper installed'
 else
   bad 'timedatectl wrapper or /usr/bin/timedatectl.real is missing'
+fi
+
+# Units a container cannot use are masked exactly like getty@tty1: an
+# /etc/systemd/system/<unit> symlink to /dev/null.
+for unit in snmpd.service networkd-dispatcher.service smartmontools.service \
+  apt-daily.timer apt-daily.service apt-daily-upgrade.timer apt-daily-upgrade.service \
+  dpkg-db-backup.timer dpkg-db-backup.service fstrim.timer fstrim.service; do
+  if [ "$(readlink "/etc/systemd/system/${unit}" 2>/dev/null || :)" = /dev/null ]; then
+    ok "masked unit ${unit}"
+  else
+    bad "masked unit /etc/systemd/system/${unit} is not a symlink to /dev/null"
+  fi
+done
+check_absent 'smartd.service alias removed' /etc/systemd/system/smartd.service
+
+# The *.wants links that used to pull the masked units in are gone.
+for link in multi-user.target.wants/snmpd.service \
+  multi-user.target.wants/networkd-dispatcher.service \
+  multi-user.target.wants/smartmontools.service \
+  timers.target.wants/apt-daily.timer \
+  timers.target.wants/apt-daily-upgrade.timer \
+  timers.target.wants/dpkg-db-backup.timer \
+  timers.target.wants/fstrim.timer; do
+  if [ -e "/etc/systemd/system/${link}" ] || [ -L "/etc/systemd/system/${link}" ]; then
+    bad "wants link /etc/systemd/system/${link} is still present"
+  else
+    ok "wants link removed: ${link}"
+  fi
+done
+
+# The Network helper no longer mounts a tmpfs on /var/opt/unifi/tmp (that mount
+# needed CAP_SYS_ADMIN), but it still creates the directory it mounts over.
+net_helper=/usr/sbin/unifi-network-service-helper
+check_present 'Network service helper present' "${net_helper}"
+if grep -qE '^[[:space:]]*mount -t tmpfs' "${net_helper}" 2>/dev/null; then
+  bad "${net_helper} still mounts a tmpfs"
+else
+  ok "${net_helper} mounts no tmpfs"
+fi
+if grep -q 'mkdir -p "$TMPFS_DIR"' "${net_helper}" 2>/dev/null; then
+  ok "${net_helper} still creates \$TMPFS_DIR"
+else
+  bad "${net_helper} no longer creates \$TMPFS_DIR"
 fi
 
 # Softer interface details, reported but not fatal
