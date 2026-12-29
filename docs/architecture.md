@@ -1,7 +1,7 @@
 # Architecture
 
 How `mietzen/unifi-os` is put together: what Ubiquiti ships, what we change, and how the
-image talks to its external PostgreSQL and RabbitMQ.
+image talks to its external PostgreSQL, RabbitMQ and (optionally) MongoDB.
 
 ## Split-container design
 
@@ -18,9 +18,12 @@ We therefore run three containers:
 | `unifi-os` | `mietzen/unifi-os` | Ubiquiti's UOS rootfs + the embedded MongoDB that UniFi Network uses |
 | `postgres` | `postgres:14` | every UniFi OS database and role |
 | `rabbitmq` | `rabbitmq:3.13-management` | the queues between UniFi OS services |
+| `mongo` *(optional)* | `mongo:4.4` | UniFi Network's database instead of the embedded one — opt-in via `EXTERNAL_MONGODB_URL` |
 
 See [adr/0001-external-postgres-and-rabbitmq.md](adr/0001-external-postgres-and-rabbitmq.md)
-for the reasoning, including why the embedded MongoDB stays.
+for the reasoning, including why the embedded MongoDB stays, and
+[adr/0002-optional-external-mongodb.md](adr/0002-optional-external-mongodb.md) for the
+opt-in external MongoDB.
 
 ## Boot sequence
 
@@ -30,6 +33,7 @@ docker start
        ├─ wait for PostgreSQL (pg_isready) and RabbitMQ (TCP port)
        ├─ prepare /data, /srv, /persistent, /var/lib/unifi, TLS material
        ├─ render external-service configuration (see below)
+       ├─ stub or unstub unifi-mongodb.service  (external MongoDB only)
        └─ exec /root/uos-entrypoint.sh        (Ubiquiti's, unmodified)
             ├─ write /usr/lib/{platform,product_name,app_model,version}
             ├─ persist UOS_UUID in /data/uos_uuid
@@ -61,6 +65,13 @@ whose `ExecStart` is `/bin/true` with `RemainAfterExit=yes`:
 Upstream's `Wants=` links still point at them, so the boot graph is unchanged and nothing
 waits for a service that will never come up. The RabbitMQ high-tier-tuning drop-in and
 `epmd` unit/socket links are dropped.
+
+`unifi-mongodb.service` follows the same pattern, but at *run* time instead of build time:
+the image ships the template `/usr/local/share/uos-docker/unifi-mongodb.service` and
+`uos-entrypoint` installs it as `/etc/systemd/system/unifi-mongodb.service` only when an
+external MongoDB is configured, removing it again when the embedded database is the target
+(see [External service wiring](#external-service-wiring)). The embedded mongod and its unit
+stay untouched in the image — the unit must not be masked, `unifi.service` requires it.
 
 ## What is masked
 
@@ -125,6 +136,7 @@ Three things to know about the boundaries:
 | `dropuser` is a no-op | the console's restore drops and recreates roles without a password, which would lock every service out of the external database |
 | `timedatectl` wrapper (`/usr/bin/timedatectl.real` keeps the original) | `unifi-core` refuses console logins while `timedatectl show --property=NTPSynchronized` reports `no`, which is always the case in a container |
 | `/etc/sudoers.d/90-uos-postgres` | keeps `/usr/local/bin` first in `secure_path` and passes `PGHOST`/`PGPORT`/`PGPASSWORD` through sudo |
+| `/usr/local/share/uos-docker/unifi-mongodb.service` | template of the stub `uos-entrypoint` installs as `/etc/systemd/system/unifi-mongodb.service` when `EXTERNAL_MONGODB_URL` (or a console-written `MONGO_CONNECTION_OVERRIDE`) points Network at an external MongoDB — the embedded mongod stays the default, so the template is not an installed unit |
 
 ## External service wiring
 
@@ -150,6 +162,27 @@ Per-service connection props (`/data/<service>/ws/config.props`, and
 `rmq.password` and, when set, `system_ip` from `UOS_SYSTEM_IP`. Existing keys in
 `system.properties` are preserved.
 
+`env-overrides` is *shared* with the console, which appends its own keys to it — the
+`MONGO_CONNECTION_OVERRIDE` of the external-MongoDB toggle and the `UNIFI_JVM_OPTS` of its
+Network memory limit setting. The entrypoint therefore merges instead of overwriting: it
+drops only the keys it owns (`UNIFI_MQ_ENABLED`, `UNIFI_POSTGRESQL_*`, `SPRING_RABBITMQ_*`,
+its own header line) and keeps every other line verbatim, in the same style as
+`system.properties`. Replacing the whole file would silently throw those settings away on
+every boot.
+
+**MongoDB** (optional) — with `EXTERNAL_MONGODB_URL` set, `MONGO_CONNECTION_OVERRIDE=<uri>`
+is appended to `env-overrides` (that variable is what Network reads to skip the embedded
+database), and `/etc/systemd/system/unifi-mongodb.service` is replaced by the stub from
+`/usr/local/share/uos-docker/unifi-mongodb.service` so the embedded mongod does not start.
+`unifi.service` has a hard `Requires=/After=unifi-mongodb.service` drop-in, so the unit has
+to stay startable — masking it would break Network. Without `EXTERNAL_MONGODB_URL` a
+`MONGO_CONNECTION_OVERRIDE` the console wrote is honoured instead, and if there is none the
+stub is removed again so the upstream unit runs the embedded mongod. The console rewrites
+`127.0.0.1`/`localhost` to `host.docker.internal` when it saves; the entrypoint rewrites the
+host list back to `127.0.0.1` when it writes the line. The URI is probed for up to 30 s and
+a warning is logged when nothing answers — the container boots either way. The mongod
+binaries stay in the image: this is a switch, not a removal.
+
 **TLS** — `/data/unifi-core/config/unifi-core.{crt,key,ca.crt}` is generated as a
 self-signed certificate (CN `unifi.local`, RSA 2048, 3650 days) when missing.
 
@@ -162,7 +195,7 @@ The full environment variable table is in the [README](../README.md#environment-
 | `/data` | unifi-core config, certificates, `uos_uuid`, per-service `config.props` | regenerated config, persistent identity |
 | `/srv` | `/srv/unifi-core` | unifi-core's working directory |
 | `/persistent` | `/persistent/.config` | UOS config persistence |
-| `/var/lib/unifi` | UniFi Network data, `db/` (MongoDB), `env-overrides`, `system.properties` | the data you cannot lose |
+| `/var/lib/unifi` | UniFi Network data, `db/` (MongoDB), `env-overrides`, `system.properties` | the data you cannot lose — with `EXTERNAL_MONGODB_URL` the Network data lives in the external MongoDB instead and `db/` stays unused |
 | `/var/log` | logs | optional |
 
 ## Image build pipeline
@@ -201,3 +234,11 @@ they can reach — not the container IP.
 UniFi Network's SQL layer is not compatible with PostgreSQL 15 or newer (the `$1AND`
 placeholder syntax `ulp-go` emits was removed). `postgres:14` is therefore a hard ceiling,
 not a minimum, and Dependabot is configured to leave the major version alone.
+
+## Why MongoDB 4.4
+
+The embedded server is 3.6.23, and UniFi Network 10's feature compatibility version table
+ends at 4.4 — `5.0` and `7.0` are not in it. An external MongoDB therefore has to be 3.6 to
+4.4; `mongo:4.4` is the sensible target. Dumping the embedded database with the 4.4 tools
+works (validated against 3.6.23), so no second tool image is needed for a migration — see
+[Migrating the embedded database](../README.md#migrating-the-embedded-database).

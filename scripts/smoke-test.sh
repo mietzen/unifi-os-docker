@@ -147,6 +147,36 @@ check_tool_present 'pg_isready kept' /usr/lib/postgresql/14/bin/pg_isready /usr/
 check_tool_present 'pg_dumpall kept' /usr/lib/postgresql/14/bin/pg_dumpall /usr/bin/pg_dumpall
 check_present 'embedded MongoDB kept' /usr/bin/mongod
 
+# The embedded MongoDB is the default. Its unit may not be masked (unifi.service
+# Requires= it) and the stub our entrypoint writes for an external MongoDB is a
+# template, not part of the image.
+mongo_stub_template=/usr/local/share/uos-docker/unifi-mongodb.service
+check_present 'external MongoDB stub template shipped' "${mongo_stub_template}"
+if grep -q 'Type=oneshot' "${mongo_stub_template}" 2>/dev/null \
+   && grep -q 'ExecStart=/bin/true' "${mongo_stub_template}" 2>/dev/null \
+   && grep -q 'RemainAfterExit=yes' "${mongo_stub_template}" 2>/dev/null; then
+  ok 'stub template is a one-shot /bin/true unit'
+else
+  bad "${mongo_stub_template} is not a one-shot /bin/true unit"
+fi
+if grep -q 'UOS_DOCKER_UNIFI_MONGODB_STUB' "${mongo_stub_template}" 2>/dev/null; then
+  ok 'stub template carries the entrypoint marker'
+else
+  bad "${mongo_stub_template} has no UOS_DOCKER_UNIFI_MONGODB_STUB marker"
+fi
+check_present 'upstream unifi-mongodb.service kept' /usr/lib/systemd/system/unifi-mongodb.service
+check_absent 'no unifi-mongodb stub installed in the image' /etc/systemd/system/unifi-mongodb.service
+if [ "$(readlink /etc/systemd/system/unifi-mongodb.service 2>/dev/null || :)" = /dev/null ]; then
+  bad 'unifi-mongodb.service is masked, unifi.service Requires= it'
+else
+  ok 'unifi-mongodb.service is not masked'
+fi
+if grep -q 'Requires=unifi-mongodb.service' /usr/lib/systemd/system/unifi.service.d/unifi-mongodb.conf 2>/dev/null; then
+  ok 'unifi.service still Requires= unifi-mongodb.service'
+else
+  warn 'no Requires=unifi-mongodb.service drop-in any more - the stub may be unnecessary'
+fi
+
 # External RabbitMQ: server, Erlang and configuration dropped
 check_absent 'embedded RabbitMQ removed' /usr/lib/rabbitmq
 check_absent 'embedded Erlang removed' /usr/lib/erlang
@@ -229,6 +259,35 @@ set -e
 if [ "${inner_rc}" -ne 0 ]; then
   bad "in-container checks failed (exit ${inner_rc})"
 fi
+
+echo "== entrypoint environment contract (${IMAGE})"
+# Our entrypoint validates its environment before it talks to any backing
+# service, so a bad EXTERNAL_MONGODB_URL fails the start-up without a database
+# around - the one part of the external-MongoDB code path that is testable from
+# the image alone.
+entrypoint_rejects() { # <label> <value> <expected message substring>
+  local label="$1" value="$2" expect="$3" out rc
+  set +e
+  out="$(docker run --rm \
+    -e PGPASSWORD=smoke -e RABBITMQ_PASSWORD=smoke \
+    -e "EXTERNAL_MONGODB_URL=${value}" \
+    "${IMAGE}" 2>&1)"
+  rc=$?
+  set -e
+  if [ "${rc}" -eq 0 ]; then
+    bad "${label}: the entrypoint accepted it"
+  elif ! printf '%s' "${out}" | grep -qF "${expect}"; then
+    bad "${label}: unexpected output: $(printf '%s' "${out}" | tail -n 1)"
+  else
+    ok "${label}"
+  fi
+}
+entrypoint_rejects 'EXTERNAL_MONGODB_URL with a foreign scheme is rejected' \
+  'mysql://mongo:3306/unifi' \
+  'EXTERNAL_MONGODB_URL must be a mongodb:// or mongodb+srv:// URI'
+entrypoint_rejects 'EXTERNAL_MONGODB_URL with a line break is rejected' \
+  "$(printf 'mongodb://mongo:27017/unifi\nsecond')" \
+  'EXTERNAL_MONGODB_URL must not contain whitespace, line breaks, quotes or backslashes'
 
 if [ "${failures}" -ne 0 ]; then
   echo "smoke test FAILED (${failures} check(s))" >&2

@@ -4,6 +4,10 @@
 #   postgres   external PostgreSQL 14 -- hard requirement, PG15+ breaks UniFi Network
 #   rabbitmq   external RabbitMQ 3.13
 #
+# UniFi Network's MongoDB runs inside the unifi-os container unless
+# EXTERNAL_MONGODB_URL points it at a MongoDB of your own (then add a
+# mongo:4.4 service to this network -- see README, "External MongoDB").
+#
 # Copy .env.example to .env and set the passwords before the first start:
 #
 #   cp .env.example .env && $EDITOR .env && docker compose up -d
@@ -41,6 +45,10 @@ services:
       RABBITMQ_USERNAME: unifi
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in .env}
       # RABBITMQ_URI: amqp://unifi:${RABBITMQ_PASSWORD}@rabbitmq:5672  # amqp:// only
+      # Optional: UniFi Network's MongoDB instead of the embedded one. Requires a
+      # MongoDB 3.6 - 4.4 on this network (see README, "External MongoDB"); the
+      # embedded mongod is stubbed out while this is set.
+      # EXTERNAL_MONGODB_URL: mongodb://unifi:<password>@mongo:27017/ace?authSource=admin
       # Optional: address written to UniFi Network's system_ip (inform/STUN address).
       # UOS_SYSTEM_IP: 192.0.2.10
     ports:

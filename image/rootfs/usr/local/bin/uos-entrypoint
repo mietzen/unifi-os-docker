@@ -13,6 +13,9 @@
 #   * creates the directory layout below the mounted volumes,
 #   * writes the per-service configuration that points the apps at the
 #     external PostgreSQL / RabbitMQ,
+#   * stubs out the embedded MongoDB when an external MongoDB is configured
+#     (EXTERNAL_MONGODB_URL, or the console's "Use External MongoDB Server"
+#     toggle in /var/lib/unifi/env-overrides),
 #   * generates the console's self-signed certificate on first start.
 #
 # Everything it writes is idempotent, so restarts and image updates keep the
@@ -83,6 +86,27 @@ fi
 : "${PGPASSWORD:?PGPASSWORD is required (password of the UOS roles in the external PostgreSQL)}"
 PGSUPERUSER_PASSWORD=${PGSUPERUSER_PASSWORD:-}
 UOS_SYSTEM_IP=${UOS_SYSTEM_IP:-}
+
+# Optional: an external MongoDB for UniFi Network instead of the embedded
+# mongod (3.6.23) that ships in this image.  Unset means the embedded database
+# is used - and a MONGO_CONNECTION_OVERRIDE the console wrote into
+# /var/lib/unifi/env-overrides is honoured as well, see the env-overrides
+# section below.
+EXTERNAL_MONGODB_URL=${EXTERNAL_MONGODB_URL:-}
+if [ -n "$EXTERNAL_MONGODB_URL" ]; then
+    case $EXTERNAL_MONGODB_URL in
+        mongodb://*|mongodb+srv://*) ;;
+        *) die "EXTERNAL_MONGODB_URL must be a mongodb:// or mongodb+srv:// URI" ;;
+    esac
+    # The URI ends up in a line based systemd EnvironmentFile, where
+    # whitespace, line breaks, quotes and backslashes would have to be escaped.
+    # None of them is valid in a MongoDB URI, and escaping them silently would
+    # only move the failure into Network's connection attempt.
+    case $EXTERNAL_MONGODB_URL in
+        *[[:space:]]*|*\"*|*\'*|*\\*)
+            die "EXTERNAL_MONGODB_URL must not contain whitespace, line breaks, quotes or backslashes" ;;
+    esac
+fi
 [ -n "$RABBITMQ_PASSWORD" ] \
     || die "RABBITMQ_PASSWORD is required (or set RABBITMQ_URI)"
 
@@ -140,6 +164,45 @@ props_escape() {
     v=${v//$'\n'/\\n}
     v=${v//$'\r'/\\r}
     printf '%s' "$v"
+}
+
+# The console rewrites 127.0.0.1/localhost to host.docker.internal when it saves
+# its "Use External MongoDB Server" toggle, and that name only resolves on
+# Docker Desktop.  Rewrite the host list back to 127.0.0.1 - only the authority,
+# so credentials and the query string are never touched.
+normalise_mongo_url() {
+    local url=$1 rest head authority hostlist userinfo
+    case $url in
+        *://*) rest=${url#*://} ;;
+        *) printf '%s' "$url"; return 0 ;;
+    esac
+    # The authority ends at the first '?' or '/', whichever comes first.
+    head=${rest%%\?*}
+    case $head in
+        */*) authority=${head%%/*} ;;
+        *)   authority=$head ;;
+    esac
+    # Everything before the last '@' is userinfo and stays as it is.
+    hostlist=${authority##*@}
+    userinfo=${authority%"$hostlist"}
+    hostlist=${hostlist//host.docker.internal/127.0.0.1}
+    printf '%s://%s%s%s' "${url%%://*}" "$userinfo" "$hostlist" "${rest#"$authority"}"
+}
+
+# A MongoDB URI for a log line: scheme and host list only.  The URI may carry
+# credentials, they never reach the journal.
+redact_mongo_url() {
+    local url=$1 rest head authority
+    case $url in
+        *://*) rest=${url#*://} ;;
+        *) printf '%s' '<unparsable>'; return 0 ;;
+    esac
+    head=${rest%%\?*}
+    case $head in
+        */*) authority=${head%%/*} ;;
+        *)   authority=$head ;;
+    esac
+    printf '%s://%s' "${url%%://*}" "${authority##*@}"
 }
 
 # write_file <path> <mode> <owner[:group]>   -- content on stdin
@@ -206,6 +269,7 @@ fi
 # ---------------------------------------------------------------------------
 PG_READY_TIMEOUT=120
 RABBITMQ_READY_TIMEOUT=60
+MONGO_READY_TIMEOUT=30
 
 pg_is_ready() {
     local tool
@@ -243,6 +307,46 @@ wait_for_rabbitmq() {
         waited=$((waited + 2))
     done
     log "RabbitMQ is ready"
+}
+
+# An external MongoDB is the user's service: never wait for it forever, and
+# never refuse to boot because of it.  Network retries the connection on its
+# own; a warning here is what turns "the console hangs" into a journal line.
+# mongodb+srv:// URIs are resolved through DNS SRV records by Network, and host
+# lists are skipped - only a plain mongodb://host[:port] is probed.
+wait_for_external_mongodb() {
+    local url=$1 rest head host port waited=0
+    case $url in
+        mongodb://*) rest=${url#mongodb://} ;;
+        *)
+            log "EXTERNAL_MONGODB_URL uses mongodb+srv://, leaving the SRV lookup to Network"
+            return 0
+            ;;
+    esac
+    head=${rest%%\?*}
+    head=${head%%/*}
+    head=${head##*@}
+    host=${head%%,*}
+    case $host in
+        *:*) port=${host##*:}; host=${host%%:*} ;;
+        *)   port=27017 ;;
+    esac
+    case $host in
+        ''|*[!A-Za-z0-9._-]*) return 0 ;;   # IPv6 literals and friends
+    esac
+    case $port in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    log "waiting for the external MongoDB at $host:$port"
+    until port_is_open "$host" "$port"; do
+        if [ "$waited" -ge "$MONGO_READY_TIMEOUT" ]; then
+            log "WARNING: the external MongoDB at $host:$port is not reachable - UniFi Network will not be able to connect"
+            return 0
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    log "external MongoDB is reachable"
 }
 
 wait_for_postgres
@@ -430,8 +534,56 @@ fi
 # ---------------------------------------------------------------------------
 # UniFi Network: /var/lib/unifi/env-overrides is read by unifi.service
 # (EnvironmentFile=), the rmq.*/system_ip keys below by Network itself.
+#
+# The file is shared with the console, which appends its own keys to it: the
+# MONGO_CONNECTION_OVERRIDE of the "Use External MongoDB Server" toggle and the
+# UNIFI_JVM_OPTS of its Network memory limit setting.  Only the keys this
+# script owns are replaced, everything else is kept verbatim - writing the file
+# from scratch would silently drop those settings on every boot.
 # ---------------------------------------------------------------------------
+OVERRIDES_FILE=/var/lib/unifi/env-overrides
+MONGO_OVERRIDE_KEY=MONGO_CONNECTION_OVERRIDE
+
+# Value of one key in the existing env-overrides file, without quotes; empty
+# when the file or the key is not there.  systemd's EnvironmentFile syntax
+# allows an unquoted rest-of-line and single or double quoted values.
+env_overrides_value() {
+    local key=$1 line value
+    [ -f "$OVERRIDES_FILE" ] || return 0
+    line=$(grep -m1 -E "^${key}=" "$OVERRIDES_FILE" || true)
+    [ -n "$line" ] || return 0
+    value=${line#"${key}="}
+    case $value in
+        \"*\") value=${value#\"}; value=${value%\"} ;;
+        \'*\') value=${value#\'}; value=${value%\'} ;;
+    esac
+    printf '%s' "$value"
+}
+
+# Effective external MongoDB: EXTERNAL_MONGODB_URL wins over the console
+# toggle, and is re-applied on every boot.
+MONGO_URL=${EXTERNAL_MONGODB_URL:-}
+MONGO_SOURCE='EXTERNAL_MONGODB_URL'
+if [ -z "$MONGO_URL" ]; then
+    MONGO_URL=$(env_overrides_value "$MONGO_OVERRIDE_KEY")
+    MONGO_SOURCE='the console toggle in env-overrides'
+fi
+if [ -n "$MONGO_URL" ]; then
+    MONGO_URL=$(normalise_mongo_url "$MONGO_URL")
+    log "external MongoDB $(redact_mongo_url "$MONGO_URL") from $MONGO_SOURCE, the embedded mongod stays off"
+fi
+
 {
+    # Our own keys are dropped and re-added below; every other line - the
+    # console's MONGO_CONNECTION_OVERRIDE and UNIFI_JVM_OPTS, comments of the
+    # console - is kept.  MONGO_CONNECTION_OVERRIDE is rewritten because the
+    # effective URI is appended again (normalised) right after our block.
+    keep='^(UNIFI_MQ_ENABLED|UNIFI_POSTGRESQL_[A-Za-z0-9_]*|SPRING_RABBITMQ_[A-Za-z0-9_]*)='
+    keep="${keep}|^${MONGO_OVERRIDE_KEY}="
+    keep="${keep}|^# Written by /usr/local/bin/uos-entrypoint"
+    if [ -f "$OVERRIDES_FILE" ]; then
+        grep -vE "$keep" "$OVERRIDES_FILE" || true
+    fi
     printf '# Written by /usr/local/bin/uos-entrypoint on every start.\n'
     printf 'UNIFI_MQ_ENABLED=true\n'
     printf 'UNIFI_POSTGRESQL_HOST=%s\n' "$(env_escape "$PGHOST")"
@@ -446,7 +598,10 @@ fi
     if [ -n "$RABBITMQ_VHOST" ]; then
         printf 'SPRING_RABBITMQ_VIRTUAL_HOST=%s\n' "$(env_escape "$RABBITMQ_VHOST")"
     fi
-} | write_file /var/lib/unifi/env-overrides 0640 "root:$(group_or_root unifi)"
+    if [ -n "$MONGO_URL" ]; then
+        printf '%s=%s\n' "$MONGO_OVERRIDE_KEY" "$(env_escape "$MONGO_URL")"
+    fi
+} | write_file "$OVERRIDES_FILE" 0640 "root:$(group_or_root unifi)"
 
 # Network's own system.properties: merge, never clobber what Network wrote.
 ensure_system_properties() {
@@ -480,6 +635,32 @@ ensure_system_properties() {
     rm -f "$tmp"
 }
 ensure_system_properties
+
+# ---------------------------------------------------------------------------
+# Embedded MongoDB: unifi.service has a hard Requires=/After=
+# unifi-mongodb.service drop-in, so that unit has to stay startable - but with
+# an external MongoDB in use the embedded mongod 3.6 must not run.  The unit is
+# replaced by a stub (the same shape as the PostgreSQL and RabbitMQ stubs in
+# this image), and the stub is removed again when the embedded database is the
+# target, which hands the unit back to upstream.  The mongod binaries stay in
+# the image - this is an opt-in switch, not a removal.
+# ---------------------------------------------------------------------------
+MONGO_UNIT=/etc/systemd/system/unifi-mongodb.service
+MONGO_STUB_TEMPLATE=/usr/local/share/uos-docker/unifi-mongodb.service
+MONGO_STUB_MARKER='UOS_DOCKER_UNIFI_MONGODB_STUB'
+
+if [ -n "$MONGO_URL" ]; then
+    [ -f "$MONGO_STUB_TEMPLATE" ] \
+        || die "$MONGO_STUB_TEMPLATE is missing, cannot stub unifi-mongodb.service"
+    write_file "$MONGO_UNIT" 0644 root:root <"$MONGO_STUB_TEMPLATE"
+    log "unifi-mongodb.service replaced by the stub, the embedded mongod does not start"
+    wait_for_external_mongodb "$MONGO_URL"
+elif [ -f "$MONGO_UNIT" ] && grep -q "$MONGO_STUB_MARKER" "$MONGO_UNIT"; then
+    rm -f "$MONGO_UNIT"
+    log "our unifi-mongodb.service stub removed, the embedded mongod starts again"
+else
+    log "embedded MongoDB in use (set EXTERNAL_MONGODB_URL or the console toggle for an external one)"
+fi
 
 # ---------------------------------------------------------------------------
 # Everything is in place.  Upstream creates /persistent/.config, writes

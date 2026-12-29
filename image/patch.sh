@@ -10,7 +10,9 @@
 #   * mask the units that do nothing in a container (snmpd, smartmontools,
 #     networkd-dispatcher, apt-daily*, dpkg-db-backup*, fstrim*) and remove the
 #     one tmpfs mount that would otherwise need CAP_SYS_ADMIN
-#   * install our overlay (entrypoint, PostgreSQL shims, systemd stubs, ...)
+#   * install our overlay (entrypoint, PostgreSQL shims, systemd stubs, the
+#     template of the stub that replaces unifi-mongodb.service when an external
+#     MongoDB is configured, ...)
 #
 # Every step asserts the state it expects, so a new upstream release makes the
 # build fail loudly instead of producing a subtly broken image.  The script is
@@ -26,6 +28,7 @@
 set -Eeuo pipefail
 
 log() { printf '[patch] %s\n' "$*" >&2; }
+warn() { printf '[patch] WARNING: %s\n' "$*" >&2; }
 die() { printf '[patch] ERROR: %s\n' "$*" >&2; exit 1; }
 
 [ $# -ge 1 ] || die "usage: patch.sh <rootfs> [overlay-dir]"
@@ -85,11 +88,21 @@ set_line() {
 # ---------------------------------------------------------------------------
 for path in etc/os-release sbin/init root/uos-entrypoint.sh \
             etc/default/unifi-core_advanced etc/default/unifi \
-            usr/lib/systemd/system/unifi-core.service usr/bin/mongod; do
+            usr/lib/systemd/system/unifi-core.service usr/bin/mongod \
+            usr/lib/systemd/system/unifi-mongodb.service; do
     have "$path" || die "/$path not found, this does not look like a UOS rootfs"
 done
 need_file /root/uos-entrypoint.sh
 need_file /usr/bin/mongod
+# The embedded MongoDB is the default of this image, and our entrypoint replaces
+# its unit with a stub only when an external MongoDB is configured - so the
+# upstream unit has to be here.
+need_file /usr/lib/systemd/system/unifi-mongodb.service
+# unifi.service has a hard Requires=/After=unifi-mongodb.service drop-in.  It is
+# the reason the unit is stubbed instead of masked; without it the stub is
+# merely harmless, so this is a note and not a build failure.
+have /usr/lib/systemd/system/unifi.service.d/unifi-mongodb.conf \
+    || warn "unifi.service has no unifi-mongodb.conf drop-in any more, the unifi-mongodb.service stub may be unnecessary"
 log "patching $ROOTFS"
 
 # ---------------------------------------------------------------------------
@@ -454,6 +467,15 @@ if [ -n "$OVERLAY" ]; then
         chmod 0644 "$(p "etc/systemd/system/$unit")"
     done
 
+    # Template for the stub our entrypoint installs as
+    # /etc/systemd/system/unifi-mongodb.service when an external MongoDB is
+    # configured (EXTERNAL_MONGODB_URL or the console toggle).  It is a
+    # template and not an installed unit: the embedded mongod stays the default.
+    MONGO_STUB_TEMPLATE=usr/local/share/uos-docker/unifi-mongodb.service
+    need_file "$MONGO_STUB_TEMPLATE"
+    chown 0:0 "$(p "$MONGO_STUB_TEMPLATE")"
+    chmod 0644 "$(p "$MONGO_STUB_TEMPLATE")"
+
     # Build metadata read by our entrypoint.  Kept free of secrets, it only
     # carries the identity that upstream's entrypoint expects in the
     # environment.
@@ -486,6 +508,7 @@ if [ -n "$OVERLAY" ]; then
     done
     need_file /etc/sudoers.d/90-uos-postgres
     need_file /etc/uos-docker.env
+    need_file /usr/local/share/uos-docker/unifi-mongodb.service
     grep -q 'UOS_DOCKER_TIMEDATECTL_WRAPPER' "$(p /usr/bin/timedatectl)" \
         || die "/usr/bin/timedatectl is not our wrapper"
     grep -q '^FIRMWARE_PLATFORM=' "$(p /etc/uos-docker.env)" \
@@ -518,6 +541,12 @@ need_gone /usr/bin/epmd
 need_gone /usr/lib/systemd/system/epmd.service
 need_gone /etc/systemd/system/multi-user.target.wants/epmd.service
 need_file /usr/bin/mongod
+# The embedded MongoDB is the default: /etc/systemd/system/unifi-mongodb.service
+# is the stub our entrypoint writes only at run time, when an external MongoDB
+# is configured.  It must not be part of the image - and the unit must not be
+# masked either, unifi.service Requires= it and would fail to start.
+need_gone /etc/systemd/system/unifi-mongodb.service
+need_file /usr/lib/systemd/system/unifi-mongodb.service
 for bin in $PG_CLIENT_BINS; do
     need_file "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin"
 done

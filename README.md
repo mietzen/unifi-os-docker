@@ -15,14 +15,16 @@ their own containers:
 | `unifi-os` | `mietzen/unifi-os` (this repo) | Ubiquiti's UniFi OS Server rootfs, systemd based, unmodified apart from the patches described in [docs/architecture.md](docs/architecture.md) |
 | `postgres` | `postgres:14` | external PostgreSQL 14 for every UniFi OS service |
 | `rabbitmq` | `rabbitmq:3.13-management` | external RabbitMQ queue broker |
+| *(optional)* `mongo` | `mongo:4.4` | external MongoDB for UniFi Network instead of the embedded one — see [External MongoDB](#external-mongodb-optional) |
 
 Only the embedded PostgreSQL 16 tree, the PostgreSQL 14 **server** binaries and
 RabbitMQ/Erlang are removed. The PostgreSQL 14 **client** tools stay — `psql`, `createdb`,
 `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`, `pg_dumpall` and
 `pg_config`; the wrappers in the image point them at the external server. The embedded
-MongoDB that UniFi Network uses stays as well. The containers above replace what the image
-drops, and can be backed up, monitored and upgraded independently of a UniFi OS Server
-release.
+MongoDB that UniFi Network uses stays as well, and is used unless `EXTERNAL_MONGODB_URL`
+switches Network over to a MongoDB of your own (the binaries stay either way). The
+containers above replace what the image drops, and can be backed up, monitored and upgraded
+independently of a UniFi OS Server release.
 
 > **Unofficial and experimental.** Ubiquiti does not support running UniFi OS Server in a
 > container. A UniFi OS Server release can change its internals at any time and break
@@ -89,6 +91,7 @@ below — `UOS_SYSTEM_IP` tells UniFi Network which address to hand out to them.
 | `RABBITMQ_PORT` | `5672` | RabbitMQ port |
 | `RABBITMQ_USERNAME` | `unifi` | RabbitMQ user |
 | `RABBITMQ_PASSWORD` | *(required unless `RABBITMQ_URI` is set)* | RabbitMQ password |
+| `EXTERNAL_MONGODB_URL` | *(optional)* | MongoDB URI UniFi Network should use instead of the embedded MongoDB, e.g. `mongodb://unifi:secret@mongo:27017/ace?authSource=admin`. `mongodb://` or `mongodb+srv://`, no whitespace, quotes or backslashes. See [External MongoDB](#external-mongodb-optional) |
 | `UOS_SYSTEM_IP` | *(optional)* | IP written to `system_ip` in UniFi Network's `system.properties` (inform/STUN address) |
 | `TZ` | *(optional)* | Timezone inside the container |
 
@@ -115,7 +118,7 @@ file uses them anyway.
 | `/data` | UniFi OS persistent data (unifi-core config, ulp-go, identity, certificates) |
 | `/srv` | unifi-core srv directory (`/srv/unifi-core`) |
 | `/persistent` | UniFi OS config persistence (`/persistent/.config`) |
-| `/var/lib/unifi` | UniFi Network data, including the embedded MongoDB in `db/` |
+| `/var/lib/unifi` | UniFi Network data, including the embedded MongoDB in `db/` (unused when `EXTERNAL_MONGODB_URL` is set) |
 | `/var/log` | optional logs (commented out in the compose file) |
 
 The shipped `docker-compose.yml` bind-mounts `/data`, `/srv`, `/persistent` and
@@ -194,6 +197,129 @@ rabbitmqctl add_user unifi '<password>'
 rabbitmqctl set_permissions -p / unifi ".*" ".*" ".*"
 ```
 
+## External MongoDB (optional)
+
+UniFi Network keeps its configuration in MongoDB. By default that is the MongoDB 3.6 that
+ships inside the image (`/var/lib/unifi/db`). The image can also point Network at a MongoDB
+you run yourself — the same switch Ubiquiti's console has under *Use External MongoDB
+Server*, but wired up so that it survives restarts and so that the embedded mongod really
+stays off.
+
+Set `EXTERNAL_MONGODB_URL` to a MongoDB URI and add a MongoDB to the stack:
+
+```yaml
+services:
+  unifi-os:
+    environment:
+      # the Network database is called "ace" in UOS 6; the account lives in "admin"
+      EXTERNAL_MONGODB_URL: mongodb://unifi:${MONGO_PASSWORD}@mongo:27017/ace?authSource=admin
+
+  mongo:
+    image: mongo:4.4
+    restart: unless-stopped
+    command: ["--auth"]
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD}
+    volumes:
+      - ./data/mongo:/data/db
+    # deliberately no `ports:` — only the unifi-os container talks to it
+```
+
+Both containers are on the same compose network, so `mongo` resolves inside the container.
+Do not publish 27017 unless you have to, and do not reuse the console's
+`host.docker.internal`: that name only exists on Docker Desktop.
+
+What the entrypoint does on every boot when `EXTERNAL_MONGODB_URL` is set:
+
+- it writes `MONGO_CONNECTION_OVERRIDE=<uri>` into `/var/lib/unifi/env-overrides`, the
+  `EnvironmentFile=` of `unifi.service`, and removes the other keys it owns there — anything
+  else in that file (the console's own settings) is preserved,
+- it installs `/etc/systemd/system/unifi-mongodb.service` as a stub unit (one-shot,
+  `/bin/true`, `RemainAfterExit=yes`) so the embedded mongod does not start. `unifi.service`
+  has a hard `Requires=unifi-mongodb.service` drop-in, so the unit has to stay *startable* —
+  masking it would take UniFi Network down with it,
+- it waits up to 30 s for the URI's host to accept connections and logs a warning if it does
+  not. The container boots either way; Network retries on its own.
+
+Unset the variable (or remove the console's key) and restart: the stub is removed again and
+the embedded MongoDB starts as before. The mongod binaries stay in the image.
+
+### The console toggle
+
+The console writes the same `MONGO_CONNECTION_OVERRIDE=` line into
+`/var/lib/unifi/env-overrides`, so the entrypoint honours a URI that is already in that file
+even when `EXTERNAL_MONGODB_URL` is unset. Two things to know:
+
+- **The console rewrites `127.0.0.1`/`localhost` to `host.docker.internal` when it saves**,
+  which is a Docker-Desktop-only name. The entrypoint normalises the host list back to
+  `127.0.0.1` when it rewrites the line, mirroring what the image does for the console's
+  discovery client. Enter an address that resolves inside the container — a compose service
+  name like `mongo` or a reachable IP. `127.0.0.1` means *this container*, so it only works
+  when the MongoDB runs in the container's own network namespace (`network_mode: host`).
+- **`EXTERNAL_MONGODB_URL` wins.** When it is set, it is re-applied on every boot and any
+  URI the console stored is replaced.
+- A toggle that the console saves takes effect on the next container start — the entrypoint
+  is what stubs the unit and normalises the value. Network's own restart from the console is
+  not enough.
+
+### Version caveat
+
+UniFi Network 10 (10.6.109 as shipped in UOS 6.0.24) knows MongoDB feature compatibility
+versions up to **4.4**;
+`5.0` and `7.0` are not in its table. Use **MongoDB 4.4** (or 3.6–4.2). A newer server may
+refuse Network's feature-compatibility call or leave it in a state Network does not expect.
+The embedded server is 3.6.23.
+
+### Migrating the embedded database
+
+Moving an existing installation over means moving the data, not just the pointer. The
+embedded mongod listens on `127.0.0.1:27117` inside the container, so the dump has to run
+in that container's network namespace. Tested with the `mongo:4.4` tools against the
+embedded 3.6.23 — mongodump 4.4 reads a 3.6 server, so no extra image is needed:
+
+```shell
+# 0. back up first (see Backups)
+# 1. the embedded mongod has to be running to dump it
+docker compose up -d unifi-os
+
+# 2. dump every database of the embedded MongoDB, from the container's namespace.
+#    mongodump in the mongo image runs as uid 999, so the dump directory has to
+#    be writable for it.
+mkdir -p backup && chmod 0777 backup
+docker run --rm --network container:unifi-os -v "$PWD/backup:/dump" mongo:4.4 \
+  mongodump --host 127.0.0.1:27117 --out /dump/mongo-embedded
+
+# 3. start the external MongoDB (see the compose example above) and restore into it;
+#    the restoring container has to be on the compose network next to `mongo`
+docker compose up -d mongo
+docker compose run --rm --entrypoint mongorestore -v "$PWD/backup:/dump:ro" mongo \
+  --uri "mongodb://root:<root-password>@mongo:27017/?authSource=admin" \
+  --nsExclude 'admin.*' --nsExclude 'config.*' --nsExclude 'local.*' \
+  --drop /dump/mongo-embedded
+
+# 4. create the account Network authenticates with
+docker compose exec mongo mongo --quiet -u root -p <root-password> --authenticationDatabase admin --eval '
+  db.getSiblingDB("admin").createUser({user: "unifi", pwd: "<password>", roles: [
+    {role: "readWrite", db: "ace"},      {role: "dbAdmin", db: "ace"},
+    {role: "readWrite", db: "ace_stat"}, {role: "dbAdmin", db: "ace_stat"},
+    {role: "readWrite", db: "ace_audit"},{role: "dbAdmin", db: "ace_audit"}
+  ]})'
+
+# 5. point the container at it and restart
+#    EXTERNAL_MONGODB_URL=mongodb://unifi:<password>@mongo:27017/ace?authSource=admin
+docker compose up -d unifi-os
+```
+
+`--nsExclude admin.* config.* local.*` keeps the external server's own users and session
+data; everything Network owns (`ace`, `ace_stat`, `ace_audit`, and a `unifi` database on
+older releases) is restored. Check the dump for the database names of your release before
+restoring — `ace` is the Network database in UOS 6.0.24.
+
+After the switch, `docker exec unifi-os systemctl is-active unifi-mongodb.service` reports
+`active (exited)` with no `mongod` process, and the external server's log shows
+`Authentication succeeded` for the account from the `unifi-os` container.
+
 ## First start
 
 1. `docker compose up -d`
@@ -266,6 +392,21 @@ docker compose up -d
 Without a backup of the PostgreSQL data the console has no accounts and UniFi Network has
 no configuration — the UniFi OS Server volumes alone are not enough.
 
+**With an external MongoDB** (`EXTERNAL_MONGODB_URL`) the Network data is not in
+`data/unifi-os/unifi/db` any more — the embedded mongod never starts, so that directory
+holds whatever was there before the switch. Back the external server up in the same step,
+and dump it from a container on its network:
+
+```shell
+docker compose exec mongo sh -c 'mongodump --uri "mongodb://root:<root-password>@127.0.0.1:27017/?authSource=admin" --out /tmp/dump'
+docker compose cp mongo:/tmp/dump ./mongo-backup-$(date +%F)
+docker compose exec mongo rm -rf /tmp/dump
+```
+
+Restoring the stack is unchanged — `postgres` and `rabbitmq` first, then the volumes, then
+`unifi-os` — plus a `mongorestore` into the external MongoDB from the same kind of container
+(step 3 of [Migrating the embedded database](#migrating-the-embedded-database)).
+
 ## How the image is built
 
 The image is built from Ubiquiti's own installer, not from a rebuilt rootfs:
@@ -282,8 +423,9 @@ The image is built from Ubiquiti's own installer, not from a rebuilt rootfs:
    embedded PostgreSQL 16 tree and the PostgreSQL 14 server binaries are removed (the
    PostgreSQL 14 client tools stay, the systemd units become no-op stubs), RabbitMQ/Erlang
    is removed, the units a container cannot use are masked (see
-   [Limitations](#limitations)), database calls are pointed at the external services, and
-   our entrypoint renders the configuration for them on boot.
+   [Limitations](#limitations)), database calls are pointed at the external services, our
+   entrypoint and the stub template for the opt-in external MongoDB are installed, and the
+   entrypoint renders the configuration for them on boot.
 
 Both architectures come out of the same Dockerfile and the same patch set; only the
 installer — and with it `FIRMWARE_PLATFORM` — differs between `amd64` and `arm64`.
@@ -319,6 +461,14 @@ Tags: `latest`, `6.0.24`, `6.0.24-amd64`, `6.0.24-arm64`, `amd64`, `arm64`.
   distribution that is not updated in place inside a container, and `smartmontools` /
   `networkd-dispatcher` wait for hardware and a `systemd-networkd` that a container does not
   have.
+- **`UNIFI_JVM_OPTS` in `env-overrides` replaces the image's default**, which carries
+  `-Dunifi-os.server=true`. Without that flag UniFi Network refuses to start with
+  `IllegalStateException: cpu.id missing from hardware`. The console's Network memory limit
+  setting edits the value in place, so the flag stays; if you write the line by hand, keep
+  `-Dunifi-os.server=true` (see `/etc/default/unifi`).
+- **An external MongoDB is untested with newer servers.** UniFi Network 10 knows feature
+  compatibility versions up to MongoDB 4.4 — see
+  [Version caveat](#version-caveat).
 
 ## Troubleshooting
 
