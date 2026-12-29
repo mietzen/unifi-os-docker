@@ -88,7 +88,7 @@ ARG UOS_VERSION
 ARG TARGETARCH
 
 LABEL org.opencontainers.image.title="unifi-os" \
-      org.opencontainers.image.description="UniFi OS Server (console, UniFi Network, embedded MongoDB) with external PostgreSQL 14 and RabbitMQ" \
+      org.opencontainers.image.description="UniFi OS Server (console, UniFi Network, embedded MongoDB or an external one) with external PostgreSQL 14 and RabbitMQ" \
       org.opencontainers.image.version="${UOS_VERSION}" \
       org.opencontainers.image.url="https://github.com/mietzen/unifi-os-docker" \
       org.opencontainers.image.source="https://github.com/mietzen/unifi-os-docker" \

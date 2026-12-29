@@ -34,7 +34,8 @@ Run UOS as a normal container and move the stateful backing services out of it:
 - **The embedded MongoDB stays** in the image. UniFi Network 9+ is built around MongoDB
   and its data model is not portable to an external instance without upstream support;
   its data directory is moved onto a volume (`/var/lib/unifi/db`), which gives the same
-  backup story for the file-level data.
+  backup story for the file-level data. (An *opt-in* external MongoDB was added later —
+  see [0002](0002-optional-external-mongodb.md). The default did not change.)
 - **The container interface is environment variables plus volumes**, documented in the
   README and implemented by our entrypoint, which renders the per-service configuration on
   every boot.

@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: MIT
+#
+# Template for /etc/systemd/system/unifi-mongodb.service.
+#
+# uos-entrypoint installs this as a stub when UniFi Network is pointed at an
+# external MongoDB (EXTERNAL_MONGODB_URL, or MONGO_CONNECTION_OVERRIDE in
+# /var/lib/unifi/env-overrides) and removes it again when the embedded database
+# is the target.  It is a template and not an installed unit: the image ships
+# the embedded mongod and only an opt-in replaces it, so the file lives outside
+# the systemd unit directories.
+#
+# unifi.service has a hard Requires=/After=unifi-mongodb.service drop-in, so the
+# unit has to start successfully even when no mongod is wanted - masking it
+# would make unifi.service fail.  Same shape as the PostgreSQL and RabbitMQ
+# stubs in this image: one-shot, /bin/true, RemainAfterExit.
+#
+# UOS_DOCKER_UNIFI_MONGODB_STUB is what the entrypoint looks for before it
+# removes this file again; do not drop it from the comment.
+
+[Unit]
+Description=UniFi Network MongoDB (external MongoDB, embedded mongod disabled)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+RemainAfterExit=yes

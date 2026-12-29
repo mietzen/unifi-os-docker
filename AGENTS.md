@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-unifi-os-docker publishes Ubiquiti's **UniFi OS Server** (UOS) installer payload as the Docker image `mietzen/unifi-os` (Docker Hub). The image carries the UOS rootfs minus the embedded PostgreSQL 16 tree, the PostgreSQL 14 server binaries (the PostgreSQL 14 client tools stay, for the wrappers) and RabbitMQ/Erlang; those run as external `postgres:14` and `rabbitmq:3.13` containers, wired up by our entrypoint from environment variables. The embedded MongoDB that UniFi Network uses stays in the image.
+unifi-os-docker publishes Ubiquiti's **UniFi OS Server** (UOS) installer payload as the Docker image `mietzen/unifi-os` (Docker Hub). The image carries the UOS rootfs minus the embedded PostgreSQL 16 tree, the PostgreSQL 14 server binaries (the PostgreSQL 14 client tools stay, for the wrappers) and RabbitMQ/Erlang; those run as external `postgres:14` and `rabbitmq:3.13` containers, wired up by our entrypoint from environment variables. The embedded MongoDB that UniFi Network uses stays in the image and stays the default; `EXTERNAL_MONGODB_URL` (or the console's *Use External MongoDB Server* toggle) points Network at an external `mongo:4.4` instead and stubs the embedded unit out.
 
 - **Build:** Docker image from Ubiquiti's official `unifi-os-server` installer (downloaded, SHA256-verified, unpacked at build time)
 - **Platforms:** `linux/amd64`, `linux/arm64`
@@ -80,7 +80,7 @@ UOS_FEED_FILE=fixture.json ./scripts/uos-latest.sh --write
 ./scripts/smoke-test.sh mietzen/unifi-os:6.0.24-amd64-1 linux-x64 6.0.24
 ```
 
-The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-management` + the built image started with the repo's `docker-compose.yml` (`cgroup: host` plus a read-write `/sys/fs/cgroup` bind — no `privileged`, no `cap_add`), then check that `unifi-core`, `ulp-go`, `unifi-mongodb`, `unifi` and `nginx` reach `active`, that `systemctl is-system-running` reports `running` with no failed units and that `https://<container>:443` answers. It needs a Docker host that allows the cgroup bind and a few minutes of first-boot time, so it does not run in CI. That boot has been run on `amd64`; `arm64` is built from the same Dockerfile, patches and smoke test.
+The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-management` + the built image started with the repo's `docker-compose.yml` (`cgroup: host` plus a read-write `/sys/fs/cgroup` bind — no `privileged`, no `cap_add`), then check that `unifi-core`, `ulp-go`, `unifi-mongodb`, `unifi` and `nginx` reach `active`, that `systemctl is-system-running` reports `running` with no failed units and that `https://<container>:443` answers. It needs a Docker host that allows the cgroup bind and a few minutes of first-boot time, so it does not run in CI. That boot has been run on `amd64`; `arm64` is built from the same Dockerfile, patches and smoke test. The same boot with `EXTERNAL_MONGODB_URL` pointing at a `mongo:4.4` on the compose network is the check for the opt-in external MongoDB: `systemctl is-active unifi-mongodb.service` has to report `active (exited)`, no `mongod` process may run, and the external server's log has to show the account authenticating — a foreign key in `/var/lib/unifi/env-overrides` has to survive the restart too.
 
 ## Coding Conventions
 

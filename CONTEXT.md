@@ -36,6 +36,20 @@ image reproducible and its data independently backup-able.
   every UOS service at external `postgres:14` and `rabbitmq:3.13` containers instead. The
   embedded MongoDB stays. See `docs/adr/0001-external-postgres-and-rabbitmq.md`.
 
+- **external MongoDB**: UniFi Network's database outside the container — opt-in via
+  `EXTERNAL_MONGODB_URL`, or via the console's *Use External MongoDB Server* toggle that
+  writes `MONGO_CONNECTION_OVERRIDE` into `env-overrides`. While it is in effect the
+  embedded `unifi-mongodb.service` is replaced by a stub unit so no `mongod` runs inside the
+  container; the `mongod` binaries stay in the image and the embedded database is the
+  default. See `docs/adr/0002-optional-external-mongodb.md`.
+  _Avoid_: remote mongo, mongo sidecar
+
+- **`env-overrides`**: `/var/lib/unifi/env-overrides`, the `EnvironmentFile` of
+  `unifi.service`. Shared between the entrypoint (PostgreSQL/RabbitMQ wiring, and
+  `MONGO_CONNECTION_OVERRIDE` for an external MongoDB) and the console (the MongoDB toggle,
+  `UNIFI_JVM_OPTS` for its memory limit). The entrypoint merges — it replaces only the keys
+  it owns and keeps every other line.
+
 - **stub unit**: a no-op systemd unit (`ExecStart=/bin/true`, `RemainAfterExit=yes`) that
   replaces an embedded service the split-container design removed, so upstream's `Wants=`
   links still resolve.
