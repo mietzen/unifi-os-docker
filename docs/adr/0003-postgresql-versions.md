@@ -23,6 +23,14 @@ tested against real servers: one throwaway stack per server major, each with
 | 18 | same; the `postgres:18` **image** also refuses a `/var/lib/postgresql/data` mount and wants `/var/lib/postgresql` |
 | 19.0 | same |
 
+Those results are from before the preparation described below. With it the picture changes:
+a fresh PostgreSQL 15.20 / 16.16 stack boots with all nine units active (`NRestarts=0`),
+`POST /api/setup` answers 200 and the console is configured, and the PostgreSQL log no longer
+shows `permission denied for schema public`. The `$1AND` panic then appears on the next
+`ulp-go` restart, when xorm looks up the columns of the tables that now exist: `ulp-go`
+crash-loops towards its 10-restart limit and the console fails again. So the preparation
+removes everything that was ours — the remaining blocker is one restart away, not gone.
+
 The failure is one component, `ulp-go`, with two independent causes:
 
 - **`$1AND` (the hard one).** `ulp-go-app` (Go, xorm) renders
