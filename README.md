@@ -244,6 +244,45 @@ Both containers are on the same compose network, so `mongo` resolves inside the 
 Do not publish 27017 unless you have to, and do not reuse the console's
 `host.docker.internal`: that name only exists on Docker Desktop.
 
+### The MongoDB account
+
+Network authenticates with one account that lives in the `admin` database, which is what
+the URI's `authSource=admin` is for. These roles are the minimal set that works with
+Network 10.6.109:
+
+| Role | On |
+| --- | --- |
+| `readWrite` + `dbAdmin` | `ace`, `ace_stat`, `ace_audit` |
+| `clusterMonitor` | `admin` |
+
+`clusterMonitor` is not optional: at start-up Network asks `admin` for `serverStatus` (and
+`buildInfo`) to determine the journaling state of the server. Without it the journal shows
+`ERROR mongo - Could not determine Mongo journaling state` — `error 13 Unauthorized:
+{ serverStatus: 1, $db: "admin" }` — and `server.log` stays on `journaling state unknown`
+instead of `journal enabled`.
+
+Create the account before Network starts: on a fresh stack before the first boot, when
+migrating right after the restore (step 4 of
+[Migrating the embedded database](#migrating-the-embedded-database)).
+
+```shell
+# the JS runs in mongosh and in the legacy mongo shell that mongo:4.4 ships
+docker compose exec -T mongo mongo --quiet -u root -p <root-password> \
+  --authenticationDatabase admin --eval '
+  db.getSiblingDB("admin").createUser({user: "unifi", pwd: "<password>", roles: [
+    {role: "readWrite",      db: "ace"},
+    {role: "dbAdmin",        db: "ace"},
+    {role: "readWrite",      db: "ace_stat"},
+    {role: "dbAdmin",        db: "ace_stat"},
+    {role: "readWrite",      db: "ace_audit"},
+    {role: "dbAdmin",        db: "ace_audit"},
+    {role: "clusterMonitor", db: "admin"}
+  ]})'
+
+# with mongosh the same statement goes through the URI of the admin account:
+# mongosh "mongodb://root:<root-password>@mongo:27017/admin?authSource=admin" --eval '<the JS>'
+```
+
 What the entrypoint does on every boot when `EXTERNAL_MONGODB_URL` is set:
 
 - it writes `MONGO_CONNECTION_OVERRIDE=<uri>` into `/var/lib/unifi/env-overrides`, the
@@ -258,6 +297,12 @@ What the entrypoint does on every boot when `EXTERNAL_MONGODB_URL` is set:
 
 Unset the variable (or remove the console's key) and restart: the stub is removed again and
 the embedded MongoDB starts as before. The mongod binaries stay in the image.
+
+**The embedded data directory is not a frozen snapshot.** Even with the stub in place,
+Network can start the embedded `mongod` by itself for a few seconds — observed once right
+after the switch, about 3 s, writing to `/var/lib/unifi/db`. What is left in that directory
+is therefore not a reliable copy of the pre-switch data: treat a dump/backup of the external
+MongoDB as the restore source (see [Backups](#backups)).
 
 ### The console toggle
 
@@ -280,10 +325,9 @@ even when `EXTERNAL_MONGODB_URL` is unset. Two things to know:
 ### Version caveat
 
 UniFi Network 10 (10.6.109 as shipped in UOS 6.0.24) knows MongoDB feature compatibility
-versions up to **4.4**;
-`5.0` and `7.0` are not in its table. Use **MongoDB 4.4** (or 3.6–4.2). A newer server may
-refuse Network's feature-compatibility call or leave it in a state Network does not expect.
-The embedded server is 3.6.23.
+versions up to **4.4**; `5.0` and `7.0` are not in its table. Use **MongoDB 4.4** (or
+3.6–4.2). A newer server may refuse Network's feature-compatibility call or leave it in a
+state Network does not expect. The embedded server is 3.6.23.
 
 ### Migrating the embedded database
 
@@ -312,13 +356,7 @@ docker compose run --rm --entrypoint mongorestore -v "$PWD/backup:/dump:ro" mong
   --nsExclude 'admin.*' --nsExclude 'config.*' --nsExclude 'local.*' \
   --drop /dump/mongo-embedded
 
-# 4. create the account Network authenticates with
-docker compose exec mongo mongo --quiet -u root -p <root-password> --authenticationDatabase admin --eval '
-  db.getSiblingDB("admin").createUser({user: "unifi", pwd: "<password>", roles: [
-    {role: "readWrite", db: "ace"},      {role: "dbAdmin", db: "ace"},
-    {role: "readWrite", db: "ace_stat"}, {role: "dbAdmin", db: "ace_stat"},
-    {role: "readWrite", db: "ace_audit"},{role: "dbAdmin", db: "ace_audit"}
-  ]})'
+# 4. create the account Network authenticates with - see "The MongoDB account" above
 
 # 5. point the container at it and restart
 #    EXTERNAL_MONGODB_URL=mongodb://unifi:<password>@mongo:27017/ace?authSource=admin

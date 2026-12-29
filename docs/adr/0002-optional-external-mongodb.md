@@ -80,3 +80,7 @@ Support an external MongoDB as an **opt-in**, keeping the embedded server as the
 - `env-overrides` is now a merge target, so foreign keys in it are honoured — including
   `UNIFI_JVM_OPTS`, which *replaces* the image default and has to keep
   `-Dunifi-os.server=true` or Network fails with `cpu.id missing from hardware`.
+- The stub keeps the embedded `mongod` from starting at boot, but Network can still start
+  it on its own for a few seconds (observed once after the switch, ~3 s, writing to
+  `/var/lib/unifi/db`). `/var/lib/unifi/db` is therefore not a frozen copy of the last
+  embedded database; the external server is the restore source.
