@@ -21,15 +21,35 @@
 #
 # It is installed as pg-wrapper and symlinked as psql, createdb, createuser,
 # dropdb, dropuser, pg_dump and pg_restore.
+#
+# The image carries the client tools of the PostgreSQL major UniFi OS targets
+# and of the major the payload embeds (14 and 16 in UOS 6.0.24).  The newest
+# one wins: a newer pg_dump/pg_restore talks to an older server, an older one
+# refuses a newer server - the version selection is explicit
+# (/usr/lib/postgresql/<major>/bin/<name>) instead of going through Debian's
+# pg_wrapper, which would pick a version from a cluster configuration that does
+# not exist here.
 set -uo pipefail
 
 ROLES_FILE=${UOS_POSTGRES_ROLES_FILE:-/data/postgres-roles}
+PG_FALLBACK_MAJOR=${UOS_POSTGRES_FALLBACK_MAJOR:-14}
 
 name=${0##*/}
-real="/usr/bin/${name}"
+
+real=
+for bin_dir in $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -rV); do
+    if [ -x "$bin_dir/$name" ]; then
+        real="$bin_dir/$name"
+        break
+    fi
+done
+# No version directory had it (a broken or unusual install): fall back to the
+# major UniFi OS targets, so the error message names a path.
+[ -n "$real" ] || real="/usr/lib/postgresql/${PG_FALLBACK_MAJOR}/bin/${name}"
 
 if [ ! -x "$real" ]; then
-    printf 'pg-wrapper: %s not found\n' "$real" >&2
+    printf 'pg-wrapper: %s not found in any /usr/lib/postgresql/*/bin (tried %s)\n' \
+        "$name" "$real" >&2
     exit 127
 fi
 

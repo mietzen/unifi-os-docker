@@ -3,7 +3,9 @@
 # Smoke test for a locally built mietzen/unifi-os image.
 #
 # Verifies the container interface the image has to provide: the entrypoint
-# chain, the baked-in firmware platform, the PostgreSQL 14 client tools, the
+# chain, the baked-in firmware platform, the PostgreSQL client tools (14 and the
+# newer major the payload embeds, server binaries removed), the schema grant in
+# the goapp start-up scripts, the
 # stub systemd units that replace the embedded PostgreSQL/RabbitMQ servers, the
 # removal of those servers, the disabled tmpfs mount in the Network helper (that
 # is what lets the image run without privileged or any capability) and the
@@ -121,7 +123,11 @@ else
   bad "APP_VERSION is not ${EXPECT_VERSION} in /etc/uos-docker.env"
 fi
 
-# External PostgreSQL 14: client kept, server dropped
+# External PostgreSQL 14: the 14 client tools stay as the fallback and the 14
+# server binaries are gone.  The client tools of the major the payload embeds
+# (16 in UOS 6.0.24) stay as well - the wrapper prefers them, because a newer
+# pg_dump/pg_restore talks to an older server and not the other way round - but
+# its server binaries, loadable modules and share tree go.
 psql_bin=''
 for candidate in /usr/lib/postgresql/14/bin/psql /usr/bin/psql; do
   if [ -x "${candidate}" ]; then
@@ -132,19 +138,49 @@ done
 if [ -z "${psql_bin}" ]; then
   bad 'no PostgreSQL client binary found'
 elif psql_version="$("${psql_bin}" --version 2>&1)" && printf '%s' "${psql_version}" | grep -Eq ' 14\.'; then
-  ok "PostgreSQL client is 14.x (${psql_version})"
+  ok "PostgreSQL 14 client is 14.x (${psql_version})"
 else
   bad "unexpected PostgreSQL client (${psql_bin}): ${psql_version:-no output}"
 fi
 check_present 'psql wrapper installed' /usr/local/bin/psql
 check_present 'sudoers drop-in installed' /etc/sudoers.d/90-uos-postgres
-check_absent 'embedded PostgreSQL 16 tree removed' /usr/lib/postgresql/16
-check_absent 'embedded PostgreSQL 16 share dir removed' /usr/share/postgresql/16
 check_absent 'PostgreSQL 14 server binary removed' /usr/lib/postgresql/14/bin/postgres
 check_absent 'PostgreSQL 14 initdb removed' /usr/lib/postgresql/14/bin/initdb
 check_absent 'PostgreSQL 14 pg_ctl removed' /usr/lib/postgresql/14/bin/pg_ctl
 check_tool_present 'pg_isready kept' /usr/lib/postgresql/14/bin/pg_isready /usr/bin/pg_isready
 check_tool_present 'pg_dumpall kept' /usr/lib/postgresql/14/bin/pg_dumpall /usr/bin/pg_dumpall
+for tool in psql createdb createuser dropdb dropuser pg_dump pg_restore pg_isready pg_dumpall pg_config; do
+  check_present "PostgreSQL 16 client ${tool} kept" "/usr/lib/postgresql/16/bin/${tool}"
+done
+for tool in postgres initdb pg_ctl pg_upgrade; do
+  check_absent "PostgreSQL 16 server binary ${tool} removed" "/usr/lib/postgresql/16/bin/${tool}"
+done
+check_absent 'PostgreSQL 16 loadable modules removed' /usr/lib/postgresql/16/lib
+check_absent 'PostgreSQL 16 share dir removed' /usr/share/postgresql/16
+# The wrapper picks the highest major explicitly (no Debian pg_wrapper), which
+# is what makes the 14 fallback work.
+for tool in psql pg_dump pg_restore; do
+  wrapper_out="$(/usr/local/bin/${tool} --version 2>&1 || true)"
+  if printf '%s' "${wrapper_out}" | grep -Eq ' 16\.'; then
+    ok "wrapper prefers PostgreSQL 16 for ${tool} (${wrapper_out})"
+  else
+    bad "/usr/local/bin/${tool} does not use PostgreSQL 16: ${wrapper_out:-no output}"
+  fi
+done
+# The goapp services create their own databases and only granted database-level
+# privileges - the schema grant is what keeps them working on PostgreSQL 15+.
+goapp_schema_grant=''
+for ext in /usr/lib/*/scripts/unifi-goapp-mgnt-extension.sh; do
+  if grep -qF 'grant all privileges on schema public to "${user}";' "${ext}" 2>/dev/null \
+     && grep -qF 'sudo -u postgres "psql" -d "${db}" <<EOF' "${ext}" 2>/dev/null; then
+    goapp_schema_grant="${goapp_schema_grant}${ext} "
+  fi
+done
+if [ -n "${goapp_schema_grant}" ]; then
+  ok "goapp psql_grant grants schema public (${goapp_schema_grant})"
+else
+  bad 'no goapp start-up script grants schema public any more'
+fi
 check_present 'embedded MongoDB kept' /usr/bin/mongod
 
 # The embedded MongoDB is the default. Its unit may not be masked (unifi.service

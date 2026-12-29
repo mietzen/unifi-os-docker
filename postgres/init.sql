@@ -10,8 +10,11 @@
 -- refreshed, existing databases keep their data, and the owner of every
 -- database is re-synced to the role listed below.
 --
--- PostgreSQL 14 is a hard requirement -- UniFi Network's SQL layer is not
--- compatible with server versions 15 and newer.
+-- PostgreSQL 14 is the target, not a preference: the `ulp-go` service builds SQL
+-- with a query parameter glued to the following keyword (`$1AND`), which
+-- PostgreSQL 15 and newer reject, and 15 also stopped granting CREATE on schema
+-- public to PUBLIC.  UniFi Network itself does not need 14 -- see
+-- docs/adr/0003-postgresql-versions.md for the empirical matrix.
 
 \set ON_ERROR_STOP on
 
@@ -46,11 +49,21 @@ $$;
 -- owned by unifi-credential-server and unifi-identity-update by ucs-update.
 -- The table is explicitly session-local (pg_temp) so it can never touch a
 -- table of the same name in a real schema.
+--
+-- ulp-go-syslog is the one database UniFi OS would create by itself: ulp-go's
+-- start-up script runs `sudo -u postgres createdb ulp-go-syslog`, so the
+-- database belongs to the postgres superuser rather than to the service. It
+-- exists here so the script finds it and skips that call - the service then
+-- owns its database, which is what gives it CREATE on the public schema on
+-- PostgreSQL 15 and newer (the database owner may create there, PUBLIC may
+-- not). patch.sh additionally adds a schema grant to the script's psql_grant()
+-- for the databases it does create itself, e.g. after a console restore.
 DROP TABLE IF EXISTS pg_temp.uos_init_databases;
 CREATE TEMP TABLE pg_temp.uos_init_databases (db text NOT NULL, owner_role text NOT NULL);
 INSERT INTO pg_temp.uos_init_databases (db, owner_role) VALUES
   ('unifi-core',              'unifi-core'),
   ('ulp-go',                  'ulp-go'),
+  ('ulp-go-syslog',           'ulp-go'),
   ('uid',                     'uid'),
   ('unifi-credential-server', 'unifi-credential-server'),
   ('ucs-user-assets',         'unifi-credential-server'),
