@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-unifi-os-docker publishes Ubiquiti's **UniFi OS Server** (UOS) installer payload as the Docker image `mietzen/unifi-os` (Docker Hub). The image carries the UOS rootfs minus the embedded PostgreSQL 16 tree, the PostgreSQL 14 server binaries (the PostgreSQL 14 client tools stay, for the wrappers) and RabbitMQ/Erlang; those run as external `postgres:14` and `rabbitmq:3.13` containers, wired up by our entrypoint from environment variables. The embedded MongoDB that UniFi Network uses stays in the image and stays the default; `EXTERNAL_MONGODB_URL` (or the console's *Use External MongoDB Server* toggle) points Network at an external `mongo:4.4` instead and stubs the embedded unit out.
+unifi-os-docker publishes Ubiquiti's **UniFi OS Server** (UOS) installer payload as the Docker image `mietzen/unifi-os` (Docker Hub). The image carries the UOS rootfs minus the PostgreSQL server binaries of both majors — the embedded PostgreSQL 16 tree (server, loadable modules, share) and the PostgreSQL 14 server binaries (the client tools of both majors stay, for the wrappers, which prefer 16) — and minus RabbitMQ/Erlang; those run as external `postgres:14` and `rabbitmq:3.13` containers, wired up by our entrypoint from environment variables. The embedded MongoDB that UniFi Network uses stays in the image and stays the default; `EXTERNAL_MONGODB_URL` (or the console's *Use External MongoDB Server* toggle) points Network at an external `mongo:4.4` instead and stubs the embedded unit out.
 
 - **Build:** Docker image from Ubiquiti's official `unifi-os-server` installer (downloaded, SHA256-verified, unpacked at build time)
 - **Platforms:** `linux/amd64`, `linux/arm64`
@@ -20,7 +20,8 @@ postgres/
 └── init.sql             # UOS roles and databases (idempotent)
 scripts/
 ├── uos-latest.sh        # Firmware feed -> uos-version.env (--check / --write)
-└── smoke-test.sh        # Image interface assertions, run by CI on every build
+├── smoke-test.sh        # Image interface assertions, run by CI on every build
+└── check-ulp-go-pg15.sh # Is the xorm "$1AND" template still in ulp-go-app?
 Dockerfile               # Builds the image from the pinned installer payload
 image/                   # Entrypoint, rootfs files and patches applied at build time
 docs/                    # Architecture, ADRs, agent docs
@@ -78,6 +79,9 @@ UOS_FEED_FILE=fixture.json ./scripts/uos-latest.sh --write
 
 # Image interface, against a locally built image
 ./scripts/smoke-test.sh mietzen/unifi-os:6.0.24-amd64-1 linux-x64 6.0.24
+
+# Has upstream fixed the PostgreSQL 15 blocker yet? (10 = the template is still there)
+./scripts/check-ulp-go-pg15.sh /path/to/rootfs/usr/sbin/ulp-go-app
 ```
 
 The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-management` + the built image started with the repo's `docker-compose.yml` (`cgroup: host` plus a read-write `/sys/fs/cgroup` bind — no `privileged`, no `cap_add`), then check that `unifi-core`, `ulp-go`, `unifi-mongodb`, `unifi` and `nginx` reach `active`, that `systemctl is-system-running` reports `running` with no failed units and that `https://<container>:443` answers. It needs a Docker host that allows the cgroup bind and a few minutes of first-boot time, so it does not run in CI. That boot has been run on `amd64`; `arm64` is built from the same Dockerfile, patches and smoke test. The same boot with `EXTERNAL_MONGODB_URL` pointing at a `mongo:4.4` on the compose network is the check for the opt-in external MongoDB: `systemctl is-active unifi-mongodb.service` has to report `active (exited)`, no `mongod` process may run, and the external server's log has to show the account authenticating — a foreign key in `/var/lib/unifi/env-overrides` has to survive the restart too.
@@ -86,7 +90,7 @@ The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-manage
 
 - **Version:** never hardcoded — `uos-version.env` is the single source of truth, `scripts/uos-latest.sh` the only writer
 - **Container interface:** env vars, volumes and ports are documented in `README.md`; both the entrypoint and the compose file must match that table
-- **PostgreSQL:** 14 only. UniFi Network's SQL breaks on 15+, `postgres:14` is not bumped by Dependabot
+- **PostgreSQL:** 14 only. `ulp-go` breaks on 15+ (see `docs/adr/0003-postgresql-versions.md`), `postgres:14` is not bumped by Dependabot
 - **Scripts:** POSIX shell or bash, no third-party tools (jq/curl are fine), must run on the bash 3.2 that ships with macOS
 - **Workflows:** platform list in `.github/platforms.json`, build args from `uos-version.env`, shell blocks start with `set -euo pipefail`
 - **Secrets:** GitHub App token (`secrets.APP_ID`, the numeric app ID, + `secrets.APP_PRIVATE_KEY`) for CI automation, `secrets.DOCKER_HUB_DEPLOY_KEY` + `vars.DOCKER_HUB_USERNAME` for Docker Hub

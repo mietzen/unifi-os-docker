@@ -17,12 +17,14 @@ their own containers:
 | `rabbitmq` | `rabbitmq:3.13-management` | external RabbitMQ queue broker |
 | *(optional)* `mongo` | `mongo:4.4` | external MongoDB for UniFi Network instead of the embedded one — see [External MongoDB](#external-mongodb-optional) |
 
-Only the embedded PostgreSQL 16 tree, the PostgreSQL 14 **server** binaries and
-RabbitMQ/Erlang are removed. The PostgreSQL 14 **client** tools stay — `psql`, `createdb`,
-`createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`, `pg_dumpall` and
-`pg_config`; the wrappers in the image point them at the external server. The embedded
-MongoDB that UniFi Network uses stays as well, and is used unless `EXTERNAL_MONGODB_URL`
-switches Network over to a MongoDB of your own (the binaries stay either way). The
+Only the two embedded PostgreSQL **servers** (the 16 tree the payload ships and the
+PostgreSQL 14 server binaries), RabbitMQ and Erlang are removed. The **client** tools stay —
+`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`,
+`pg_dumpall` and `pg_config` — from both majors; the wrappers in the image point them at the
+external server and prefer the newer major (16), because a newer `pg_dump`/`pg_restore` can
+talk to an older server and not the other way round. The embedded MongoDB that UniFi
+Network uses stays as well, and is used unless `EXTERNAL_MONGODB_URL` switches Network over
+to a MongoDB of your own (the binaries stay either way). The
 containers above replace what the image drops, and can be backed up, monitored and upgraded
 independently of a UniFi OS Server release.
 
@@ -42,8 +44,11 @@ independently of a UniFi OS Server release.
   operation in the payload that wanted `CAP_SYS_ADMIN` — a tmpfs mount in UniFi Network's
   start-up helper — is disabled in the image
 - Disk: the image is several GB (Ubiquiti's installer payload), plus the data volumes
-- **PostgreSQL 14 is a hard requirement.** UniFi Network's SQL is not compatible with
-  PostgreSQL 15 or newer
+- **PostgreSQL 14 is the target.** Every newer server breaks `ulp-go` at start-up — its SQL
+  layer emits `$1AND` (rejected by PostgreSQL 15 and newer) and PostgreSQL 15 also stopped
+  giving non-owners `CREATE` on schema `public` — which stops the console setup from
+  completing. Tested against 15, 16, 17, 18 and 19, see
+  [docs/adr/0003-postgresql-versions.md](docs/adr/0003-postgresql-versions.md)
 
 **Note on secrets:** `PGPASSWORD`, `PGSUPERUSER_PASSWORD` and the `RABBITMQ_*` values are
 exported into the container's systemd manager environment, so every service inside the
@@ -157,6 +162,7 @@ and these databases:
 | --- | --- |
 | `unifi-core` | `unifi-core` |
 | `ulp-go` | `ulp-go` |
+| `ulp-go-syslog` | `ulp-go` |
 | `uid` | `uid` |
 | `unifi-credential-server` | `unifi-credential-server` |
 | `ucs-user-assets` | `unifi-credential-server` |
@@ -168,6 +174,14 @@ and these databases:
 `postgres/init.sql` creates all of it and is idempotent. The compose file mounts
 `postgres/init.sh` into `/docker-entrypoint-initdb.d`, so a fresh `postgres:14` container
 creates the roles and databases on first start without any manual work.
+
+`ulp-go-syslog` would otherwise be created by `ulp-go` itself (`sudo -u postgres createdb`);
+with the database in place the start-up script finds it and skips that call, so `ulp-go`
+owns it. The image also patches `psql_grant()` in the go-app start-up scripts (ulp-go,
+ucs-agent, unifi-directory, unifi-identity-update) to add `GRANT ALL ... ON SCHEMA public`
+for the databases those scripts create themselves — after a console restore, for example.
+Both are no-ops on PostgreSQL 14 and preparation for a PostgreSQL 15+ payload with a fixed
+`ulp-go`.
 
 To apply it to a PostgreSQL container that already has a data directory, run the same
 script by hand — it is idempotent:
@@ -419,13 +433,14 @@ The image is built from Ubiquiti's own installer, not from a rebuilt rootfs:
    needed).
 3. `skopeo` + `umoci` unpack the OCI image into a rootfs, which becomes the container
    filesystem of `mietzen/unifi-os`.
-4. The patches described in [docs/architecture.md](docs/architecture.md) are applied: the
-   embedded PostgreSQL 16 tree and the PostgreSQL 14 server binaries are removed (the
-   PostgreSQL 14 client tools stay, the systemd units become no-op stubs), RabbitMQ/Erlang
-   is removed, the units a container cannot use are masked (see
-   [Limitations](#limitations)), database calls are pointed at the external services, our
-   entrypoint and the stub template for the opt-in external MongoDB are installed, and the
-   entrypoint renders the configuration for them on boot.
+4. The patches described in [docs/architecture.md](docs/architecture.md) are applied: the two
+   embedded PostgreSQL servers (the 16 tree and the PostgreSQL 14 server binaries) are
+   removed, the client tools of both majors stay (the systemd units become no-op stubs), the
+   go-app start-up scripts get the `schema public` grant, RabbitMQ/Erlang is removed, the
+   units a container cannot use are masked (see [Limitations](#limitations)), database calls
+   are pointed at the external services, our entrypoint and the stub template for the opt-in
+   external MongoDB are installed, and the entrypoint renders the configuration for them on
+   boot.
 
 Both architectures come out of the same Dockerfile and the same patch set; only the
 installer — and with it `FIRMWARE_PLATFORM` — differs between `amd64` and `arm64`.
@@ -484,8 +499,9 @@ Tags: `latest`, `6.0.24`, `6.0.24-amd64`, `6.0.24-arm64`, `amd64`, `arm64`.
   PostgreSQL was created with a different password than `PGPASSWORD`; re-run the role
   bootstrap from [PostgreSQL setup](#postgresql-setup):
   `docker compose exec -T postgres sh /docker-entrypoint-initdb.d/10-unifi-os.sh`.
-- **PostgreSQL 15+** — not supported, the Network service fails on start. Use PostgreSQL
-  14.
+- **PostgreSQL 15+** — not supported: `ulp-go` panics on start-up (`trailing junk after
+  parameter at or near "$1AND"`), so the console setup never completes. Use PostgreSQL 14;
+  see [docs/adr/0003-postgresql-versions.md](docs/adr/0003-postgresql-versions.md).
 - **Devices stay offline** — 8080/tcp, 10001/udp and 3478/udp have to be reachable from
   the devices, and `UOS_SYSTEM_IP` has to name an address they can reach.
 

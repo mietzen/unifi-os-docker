@@ -30,11 +30,12 @@ image reproducible and its data independently backup-able.
   against the pin. Exit code `10` means "the feed has a newer or republished build". A pin
   that is *newer* than the feed is not an update.
 
-- **split-container design**: the decision to run UOS without its embedded PostgreSQL 16
-  tree and PostgreSQL 14 server binaries (the PostgreSQL 14 *client* tools stay, the
-  wrappers point them at the external server) and without RabbitMQ/Erlang, and to point
-  every UOS service at external `postgres:14` and `rabbitmq:3.13` containers instead. The
-  embedded MongoDB stays. See `docs/adr/0001-external-postgres-and-rabbitmq.md`.
+- **split-container design**: the decision to run UOS without the PostgreSQL server binaries
+  of both majors — the embedded PostgreSQL 16 tree (server, loadable modules, share tree) and
+  the PostgreSQL 14 server binaries; the *client* tools of both majors stay and the wrappers
+  prefer the newer one — and without RabbitMQ/Erlang, and to point every UOS service at
+  external `postgres:14` and `rabbitmq:3.13` containers instead. The embedded MongoDB stays.
+  See `docs/adr/0001-external-postgres-and-rabbitmq.md`.
 
 - **external MongoDB**: UniFi Network's database outside the container — opt-in via
   `EXTERNAL_MONGODB_URL`, or via the console's *Use External MongoDB Server* toggle that
@@ -67,7 +68,8 @@ image reproducible and its data independently backup-able.
   `/sbin/init`.
 
 - **smoke test**: `scripts/smoke-test.sh`, the CI check of every build. It asserts the
-  container interface (entrypoint chain, pinned platform, PostgreSQL 14 client, stub
-  units, masked units, removed servers) without starting any backing service. Distinct from
-  the manual end-to-end boot test with real PostgreSQL and RabbitMQ containers.
+  container interface (entrypoint chain, pinned platform, the PostgreSQL client tools and
+  the removed servers, the goapp schema grant, stub units, masked units) without starting
+  any backing service. Distinct from the manual end-to-end boot test with real PostgreSQL
+  and RabbitMQ containers.
   _Avoid_: integration test, e2e test

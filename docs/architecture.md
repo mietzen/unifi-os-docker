@@ -48,8 +48,7 @@ container is stopped.
 
 | Removed | Replaced by |
 | --- | --- |
-| PostgreSQL 16 tree (`/usr/lib/postgresql/16`, `/usr/share/postgresql/16`) | external `postgres:14` |
-| PostgreSQL 14 **server** binaries (`postgres`, `postmaster`, `initdb`, `pg_ctl`, `pg_upgrade`, `pgbench`, ...) | external `postgres:14`; the PostgreSQL 14 **client** tools (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`, `pg_dumpall`, `pg_config`) stay and our wrappers point them at the external server |
+| PostgreSQL **server** binaries of both majors: the embedded 16 tree's `bin/` (the 16 server, `initdb`, `pg_ctl`, `pg_upgrade`, ...) with its loadable modules (`/usr/lib/postgresql/16/lib`) and its share tree, and the PostgreSQL 14 server binaries in `/usr/lib/postgresql/14/bin` | external `postgres:14`; the **client** tools (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`, `pg_dumpall`, `pg_config`) stay in both trees and our wrappers point them at the external server — preferring the newer major, see below |
 | RabbitMQ + Erlang (`/usr/lib/rabbitmq`, `/usr/lib/erlang`, `/etc/rabbitmq`, `/var/lib/rabbitmq`) | external `rabbitmq:3.13` |
 
 The embedded MongoDB that UniFi Network uses is **not** removed; its data directory is
@@ -132,7 +131,8 @@ Three things to know about the boundaries:
 | PostgreSQL and RabbitMQ removed, units stubbed (see above) | split-container design |
 | Units a container cannot use masked, their `*.wants` links and `smartd.service` alias removed | no capabilities, no failed units — see [What is masked](#what-is-masked) |
 | `/usr/sbin/unifi-network-service-helper`: the `mount -t tmpfs … /var/opt/unifi/tmp` line is commented out, the `mkdir`/`chown` above it stay | that mount was the last operation needing `CAP_SYS_ADMIN`; nothing depends on `/var/opt/unifi/tmp` being a tmpfs |
-| `pg-wrapper` (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore` symlinks) | UniFi OS calls those binaries without connection parameters; the wrapper injects `PGHOST`/`PGPORT`, resolves the password for the role the call authenticates as — `-U <role>`, otherwise the effective user, which is what `sudo -u postgres …` calls are — from `/data/postgres-roles`, and adds `--no-password` |
+| `pg-wrapper` (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore` symlinks) | UniFi OS calls those binaries without connection parameters; the wrapper injects `PGHOST`/`PGPORT`, resolves the password for the role the call authenticates as — `-U <role>`, otherwise the effective user, which is what `sudo -u postgres …` calls are — from `/data/postgres-roles`, and adds `--no-password`; it runs the client program of the highest PostgreSQL major in `/usr/lib/postgresql/*/bin` (16 today) with 14 as the fallback, explicitly by path instead of through Debian's `pg_wrapper` |
+| `psql_grant()` in the go-app start-up scripts (`/usr/lib/{ulp-go,ucs-agent,unifi-directory,unifi-identity-update}/scripts/unifi-goapp-mgnt-extension.sh`) runs `GRANT ALL … ON SCHEMA public` too, in the database it grants on | those scripts create their databases as `sudo -u postgres createdb` and only granted database-level privileges; PostgreSQL 15 removed `CREATE` on schema `public` from `PUBLIC`, so the services could no longer create their tables |
 | `dropuser` is a no-op | the console's restore drops and recreates roles without a password, which would lock every service out of the external database |
 | `timedatectl` wrapper (`/usr/bin/timedatectl.real` keeps the original) | `unifi-core` refuses console logins while `timedatectl show --property=NTPSynchronized` reports `no`, which is always the case in a container |
 | `/etc/sudoers.d/90-uos-postgres` | keeps `/usr/local/bin` first in `secure_path` and passes `PGHOST`/`PGPORT`/`PGPASSWORD` through sudo |
@@ -231,9 +231,24 @@ they can reach — not the container IP.
 
 ## Why PostgreSQL 14
 
-UniFi Network's SQL layer is not compatible with PostgreSQL 15 or newer (the `$1AND`
-placeholder syntax `ulp-go` emits was removed). `postgres:14` is therefore a hard ceiling,
-not a minimum, and Dependabot is configured to leave the major version alone.
+`postgres:14` is a hard ceiling, not a minimum, and Dependabot is configured to leave the
+major version alone. Tested against 15, 16, 17, 18 and 19: on every newer server the console
+does not get past its setup API, because `ulp-go` panics while it prepares its database.
+
+- Its SQL layer (xorm) renders the column lookup `… c.relname = $1AND s.table_schema = $2
+  …`; PostgreSQL 15 and newer reject that with `trailing junk after parameter at or near
+  "$1AND"`.
+- Because `ulp-go-syslog` was created by `sudo -u postgres createdb`, the service then also
+  hits `permission denied for schema public` — PostgreSQL 15 stopped granting `CREATE` on
+  schema `public` to `PUBLIC`.
+
+`unifi-core`, `ucs-agent`, `unifi-directory` and `unifi-identity-update` themselves work on
+15–19, and UniFi Network 10.6.109 does not talk to PostgreSQL at all (its jar carries
+`UNIFI_POSTGRESQL_*` names, nothing sets them). The client-tool side is already prepared: the
+image keeps the 16 client tools and `pg-wrapper` prefers them, and the schema grant above
+removes the second failure. See
+[adr/0003-postgresql-versions.md](adr/0003-postgresql-versions.md) for the matrix, the exact
+error messages and the checklist for re-testing a new UOS release.
 
 ## Why MongoDB 4.4
 
