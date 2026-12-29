@@ -87,7 +87,7 @@ The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-manage
 - **Version:** never hardcoded — `uos-version.env` is the single source of truth, `scripts/uos-latest.sh` the only writer
 - **Container interface:** env vars, volumes and ports are documented in `README.md`; both the entrypoint and the compose file must match that table
 - **PostgreSQL:** 14 only. UniFi Network's SQL breaks on 15+, `postgres:14` is not bumped by Dependabot
-- **Scripts:** POSIX shell or bash, no third-party tools (python3/curl are fine), must run on the bash 3.2 that ships with macOS
+- **Scripts:** POSIX shell or bash, no third-party tools (jq/curl are fine), must run on the bash 3.2 that ships with macOS
 - **Workflows:** platform list in `.github/platforms.json`, build args from `uos-version.env`, shell blocks start with `set -euo pipefail`
 - **Secrets:** GitHub App token (`secrets.APP_ID`, the numeric app ID, + `secrets.APP_PRIVATE_KEY`) for CI automation, `secrets.DOCKER_HUB_DEPLOY_KEY` + `vars.DOCKER_HUB_USERNAME` for Docker Hub
 - **No homelab details:** no private hostnames, IPs, host paths or deployment notes in the repo
