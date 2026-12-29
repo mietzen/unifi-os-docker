@@ -18,15 +18,17 @@ usually already operates.
 
 Run UOS as a normal container and move the stateful backing services out of it:
 
-- **PostgreSQL 14 becomes an external container** (`postgres:14`). The embedded PostgreSQL
-  16 tree and every PostgreSQL 14 server binary (`postgres`, `postmaster`, `initdb`,
-  `pg_ctl`, `pg_upgrade`, `pgbench`, ...) are deleted from the rootfs; the PostgreSQL 14
-  client tools (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`,
-  `pg_restore`, `pg_isready`, `pg_dumpall`, `pg_config`) stay and the command tools are
-  wrapped so that UniFi OS's `psql`/`createdb`/`createuser`/`pg_dump`/`pg_restore` calls are
-  transparently redirected to `PGHOST`/`PGPORT` with the role password injected. The systemd
-  units that started the embedded server become no-op stubs so upstream's `Wants=` links
-  still resolve.
+- **PostgreSQL 14 becomes an external container** (`postgres:14`). The server binaries of
+  both majors — the embedded PostgreSQL 16 tree (server, `initdb`, `pg_ctl`, `pg_upgrade`,
+  `pgbench`, ...) with its loadable modules and share tree, and the PostgreSQL 14 server
+  binaries — are deleted from the rootfs; the client tools of both majors (`psql`,
+  `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore`, `pg_isready`,
+  `pg_dumpall`, `pg_config`) stay and the command tools are wrapped so that UniFi OS's
+  `psql`/`createdb`/`createuser`/`pg_dump`/`pg_restore` calls are transparently redirected to
+  `PGHOST`/`PGPORT` with the role password injected. The wrapper prefers the newer client
+  major (16), which can talk to a 14 server while a 14 client refuses a newer one — see
+  [0003](0003-postgresql-versions.md). The systemd units that started the embedded server
+  become no-op stubs so upstream's `Wants=` links still resolve.
 - **RabbitMQ becomes an external container** (`rabbitmq:3.13`). RabbitMQ, Erlang, `epmd`
   and their configuration are removed from the rootfs, `rabbitmq-server.service` is
   stubbed. UniFi Network is pointed at it through `UNIFI_MQ_ENABLED` and the
@@ -40,7 +42,8 @@ Run UOS as a normal container and move the stateful backing services out of it:
   README and implemented by our entrypoint, which renders the per-service configuration on
   every boot.
 
-PostgreSQL is pinned to 14: UniFi Network's `ulp-go` SQL breaks on 15+.
+PostgreSQL is pinned to 14: `ulp-go` breaks on 15+ — tested against 15, 16, 17, 18 and 19,
+see [0003](0003-postgresql-versions.md).
 
 ## Considered Options
 

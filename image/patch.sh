@@ -6,7 +6,10 @@
 #
 #   * point the console and the apps at an *external* PostgreSQL 14 server
 #   * keep UniFi Network's data (including the embedded MongoDB) in /var/lib/unifi
-#   * drop the embedded PostgreSQL *server*, RabbitMQ and Erlang
+#   * drop the embedded PostgreSQL *servers* (the client tools of both majors
+#     stay, the wrapper prefers the newer one), RabbitMQ and Erlang
+#   * grant the services schema-level rights in the databases they create
+#     themselves (PostgreSQL 15 dropped CREATE on schema public for PUBLIC)
 #   * mask the units that do nothing in a container (snmpd, smartmontools,
 #     networkd-dispatcher, apt-daily*, dpkg-db-backup*, fstrim*) and remove the
 #     one tmpfs mount that would otherwise need CAP_SYS_ADMIN
@@ -157,18 +160,36 @@ grep -q '^EnvironmentFile=-/var/lib/unifi/env-overrides' \
 # ---------------------------------------------------------------------------
 # 3. Drop the embedded PostgreSQL *server*, RabbitMQ and Erlang
 #
-# Those services are external containers now.  The PostgreSQL 14 client
-# programs and the embedded MongoDB stay.
+# Those services are external containers now.  The PostgreSQL client programs
+# and the embedded MongoDB stay.
 #
 # The payload carries two PostgreSQL majors: the 14 the UOS apps talk to and
 # the embedded server (16 in 6.0.24).  The embedded one is derived from the
 # payload instead of being hardcoded, so a re-release or the arm64 build with a
-# different server major still builds.  14 is the version we target (PG15+
-# breaks UniFi Network) and is asserted at the end.
+# different server major still builds.  14 is the version we target (ulp-go's
+# SQL breaks on 15+, see docs/adr/0003-postgresql-versions.md) and is asserted
+# at the end.
+#
+# Of the embedded major only the client tools stay: a newer pg_dump/pg_restore
+# talks to an older server, an older one refuses a newer server, so the wrapper
+# in /usr/local/bin prefers the highest major it finds and falls back to 14.
+# The server binaries, the loadable modules and the share tree of the embedded
+# major go.
 # ---------------------------------------------------------------------------
 PG_TARGET_MAJOR=14
 [ -d "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}")" ] \
     || die "the payload has no PostgreSQL ${PG_TARGET_MAJOR}, refusing to guess the client version"
+
+# The client programs every kept PostgreSQL tree has to have, and the server
+# side programs that are dropped from it.  The two lists partition the payload's
+# bin/ directory: after the server programs are gone nothing else may be left.
+PG_CLIENT_BINS="psql createdb createuser dropdb dropuser pg_dump pg_restore
+                pg_isready pg_dumpall pg_config"
+PG_SERVER_BINS="postgres postmaster initdb pg_ctl pg_upgrade pg_resetwal
+                pg_checksums pg_controldata pg_rewind pg_basebackup pg_receivewal
+                pg_recvlogical pg_waldump pg_verifybackup pg_amcheck pg_test_fsync
+                pg_test_timing pgbench clusterdb reindexdb vacuumdb vacuumlo
+                oid2name pg_archivecleanup"
 
 embedded_pg=
 for dir in "$(p /usr/lib/postgresql)"/*; do
@@ -180,14 +201,14 @@ for dir in "$(p /usr/lib/postgresql)"/*; do
 done
 if [ -z "$embedded_pg" ]; then
     # Nothing to delete: either this tree was patched before (the getty mask of
-    # step 3 is written in both modes, so it is a reliable marker whether or
+    # step 4 is written in both modes, so it is a reliable marker whether or
     # not an overlay was used), or the payload ships no embedded server at all.
-    # The "only $PG_TARGET_MAJOR is left" assertion below still applies.
+    # The "no unexpected version is left" assertion below still applies.
     [ -L "$(p /etc/systemd/system/getty@tty1.service)" ] \
         || die "no embedded PostgreSQL server found in /usr/lib/postgresql and no trace of an earlier patch run - is this really a UniFi OS Server payload?"
     log "no embedded PostgreSQL server left, nothing to delete"
 else
-    log "embedded PostgreSQL server: $embedded_pg (keeping $PG_TARGET_MAJOR clients)"
+    log "embedded PostgreSQL server: $embedded_pg (keeping its client tools, dropping the server)"
 fi
 
 for path in usr/lib/rabbitmq usr/lib/erlang etc/rabbitmq var/lib/rabbitmq; do
@@ -195,7 +216,15 @@ for path in usr/lib/rabbitmq usr/lib/erlang etc/rabbitmq var/lib/rabbitmq; do
     need_gone "$path"
 done
 if [ -n "$embedded_pg" ]; then
-    for path in "usr/lib/postgresql/${embedded_pg}" "usr/share/postgresql/${embedded_pg}"; do
+    # The server programs of the embedded major, its loadable modules (plpgsql,
+    # the contrib extensions, the LLVM JIT bitcode) and its share tree (the
+    # bootstrap catalog, the extension SQL, the timezone data) only exist for a
+    # server that is not in the image any more.
+    for bin in $PG_SERVER_BINS; do
+        rm -f "$(p "/usr/lib/postgresql/${embedded_pg}/bin/$bin")"
+        need_gone "/usr/lib/postgresql/${embedded_pg}/bin/$bin"
+    done
+    for path in "usr/lib/postgresql/${embedded_pg}/lib" "usr/share/postgresql/${embedded_pg}"; do
         rm -rf "$(p "$path")"
         need_gone "$path"
     done
@@ -241,11 +270,6 @@ rmdir "$(p /etc/postgresql)" 2>/dev/null || true
 # The PostgreSQL 14 *server* goes as well - UOS keeps the client programs in
 # the same directory and the server would let a migrated volume be upgraded to
 # a version UniFi Network can not use.
-PG_SERVER_BINS="postgres postmaster initdb pg_ctl pg_upgrade pg_resetwal
-                pg_checksums pg_controldata pg_rewind pg_basebackup pg_receivewal
-                pg_recvlogical pg_waldump pg_verifybackup pg_amcheck pg_test_fsync
-                pg_test_timing pgbench clusterdb reindexdb vacuumdb vacuumlo
-                oid2name pg_archivecleanup"
 for bin in $PG_SERVER_BINS; do
     rm -f "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin")"
     need_gone "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin"
@@ -253,8 +277,6 @@ done
 
 # The PostgreSQL 14 client programs are what our shims wrap (plus pg_isready
 # for the start-up probe, pg_dumpall for console dumps and pg_config).
-PG_CLIENT_BINS="psql createdb createuser dropdb dropuser pg_dump pg_restore
-                pg_isready pg_dumpall pg_config"
 for bin in $PG_CLIENT_BINS; do
     [ -x "$(p "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin")" ] \
         || die "/usr/lib/postgresql/${PG_TARGET_MAJOR}/bin/$bin missing, PostgreSQL ${PG_TARGET_MAJOR} client tools are required"
@@ -307,6 +329,34 @@ for entry in "$(p /usr/bin)"/*; do
     esac
 done
 need_file /usr/bin/mongod
+
+# The goapp services (ulp-go, ucs-agent, unifi-directory, unifi-identity-update)
+# create their databases themselves when they start: `sudo -u postgres createdb
+# <db>` (so the database belongs to the postgres superuser, not to the service)
+# followed by psql_grant(), which only runs GRANT ALL PRIVILEGES ON DATABASE.  On
+# PostgreSQL 14 that is enough because PUBLIC may create in schema public; 15
+# removed that, and the service then fails with "permission denied for schema
+# public".  Give psql_grant() the schema grant as well - in the database it is
+# granting on, so the SQL has to run with -d instead of in the "postgres"
+# database the sudo call defaulted to.  Harmless on 14.
+psql_grant_patched=0
+for ext in "$(p /usr/lib)"/*/scripts/unifi-goapp-mgnt-extension.sh; do
+    [ -f "$ext" ] || continue
+    psql_grant_patched=$((psql_grant_patched + 1))
+    if ! grep -qF 'grant all privileges on schema public to "${user}";' "$ext"; then
+        sed -i -E '/^psql_grant\(\) \{/,/^\}/{
+            s|^([[:space:]]*sudo -u postgres "psql") <<EOF$|\1 -d "${db}" <<EOF|
+            s|^grant all privileges on database .*$|&\ngrant all privileges on schema public to "${user}";|
+        }' "$ext"
+    fi
+    grep -qF 'sudo -u postgres "psql" -d "${db}" <<EOF' "$ext" \
+        || die "failed to run psql_grant in the target database in /${ext#"$ROOTFS"/}"
+    grep -qF 'grant all privileges on schema public to "${user}";' "$ext" \
+        || die "failed to add the schema grant to psql_grant in /${ext#"$ROOTFS"/}"
+    bash -n "$ext" || die "psql_grant patch broke the shell syntax of /${ext#"$ROOTFS"/}"
+done
+[ "$psql_grant_patched" -gt 0 ] \
+    || die "no /usr/lib/*/scripts/unifi-goapp-mgnt-extension.sh found, the goapp schema grants could not be patched"
 
 # getty is wanted by the upstream image; a container has no console.
 ln -sfn /dev/null "$(p /etc/systemd/system/getty@tty1.service)"
@@ -516,9 +566,27 @@ if [ -n "$OVERLAY" ]; then
 fi
 
 # Things that must be gone and things that must have survived.
-# Only the PostgreSQL we target may be left, in both trees.
-[ "$(ls "$(p /usr/lib/postgresql)")" = "$PG_TARGET_MAJOR" ] \
-    || die "unexpected PostgreSQL versions left in /usr/lib/postgresql: $(ls "$(p /usr/lib/postgresql)" | tr '\n' ' ')"
+# /usr/lib/postgresql holds the 14 we target and - when the payload ships one -
+# the embedded major, of which only the client tools are left.
+pg_dirs=$(ls "$(p /usr/lib/postgresql)" | sort -n | tr '\n' ' ')
+pg_expected=$(printf '%s\n' "$PG_TARGET_MAJOR" $embedded_pg | sort -n | tr '\n' ' ')
+[ "$pg_dirs" = "$pg_expected" ] \
+    || die "unexpected PostgreSQL versions left in /usr/lib/postgresql: $pg_dirs (expected $pg_expected)"
+if [ -n "$embedded_pg" ]; then
+    for bin in $PG_CLIENT_BINS; do
+        need_file "/usr/lib/postgresql/${embedded_pg}/bin/$bin"
+    done
+    for bin in $PG_SERVER_BINS; do
+        need_gone "/usr/lib/postgresql/${embedded_pg}/bin/$bin"
+    done
+    need_gone "/usr/lib/postgresql/${embedded_pg}/lib"
+    need_gone "/usr/share/postgresql/${embedded_pg}"
+    # Nothing but the client programs may be left in that tree's bin/.
+    pg_left=$(ls "$(p "/usr/lib/postgresql/${embedded_pg}/bin")" | sort | tr '\n' ' ')
+    pg_want=$(printf '%s\n' $PG_CLIENT_BINS | sort | tr '\n' ' ')
+    [ "$pg_left" = "$pg_want" ] \
+        || die "unexpected programs in /usr/lib/postgresql/${embedded_pg}/bin: $pg_left (expected $pg_want)"
+fi
 for dir in "$(p /usr/share/postgresql)"/*/; do
     [ -d "$dir" ] || continue
     maj=${dir%/}; maj=${maj##*/}
