@@ -273,7 +273,9 @@ The image is built from Ubiquiti's own installer, not from a rebuilt rootfs:
 1. `uos-version.env` pins a UniFi OS Server release (version, installer URL and SHA256
    for `amd64` and `arm64`).
 2. The build downloads that installer, verifies the SHA256, and extracts the OCI image
-   that is embedded in it (`binwalk -e` → `image.tar`).
+   archive embedded in it: the installer is a self-extracting ELF with an embedded ZIP,
+   so `unzip -p <installer> image.tar` pulls out `image.tar` directly (binwalk is not
+   needed).
 3. `skopeo` + `umoci` unpack the OCI image into a rootfs, which becomes the container
    filesystem of `mietzen/unifi-os`.
 4. The patches described in [docs/architecture.md](docs/architecture.md) are applied: the

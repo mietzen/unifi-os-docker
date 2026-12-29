@@ -168,8 +168,8 @@ The full environment variable table is in the [README](../README.md#environment-
 ## Image build pipeline
 
 ```
-uos-version.env ──▶ download installer (SHA256-verified)
-                     └─ binwalk -e ──▶ image.tar (OCI archive, uosserver:uosserver)
+uos-version.env ──▶ download installer (SHA256-verified; self-extracting ELF, embedded ZIP)
+                     └─ unzip -p ──▶ image.tar (OCI archive, uosserver:uosserver)
                          └─ skopeo copy + umoci unpack ──▶ rootfs (~1.9 GB, Debian 13)
                              └─ apply patches + image/rootfs files ──▶ mietzen/unifi-os
 ```
