@@ -12,9 +12,10 @@ image reproducible and its data independently backup-able.
   Ubiquiti's firmware feed, not as a container.
   _Avoid_: unifi-os-server image, UOS container
 
-- **installer payload**: the OCI image (`uosserver:uosserver`) embedded in Ubiquiti's
-  `unifi-os-server` installer binary. The `Dockerfile` extracts it and turns its rootfs
-  into the filesystem of `mietzen/unifi-os`.
+- **installer payload**: the OCI image (`uosserver:uosserver`) inside Ubiquiti's
+  `unifi-os-server` installer binary — a self-extracting ELF with an embedded ZIP that
+  contains `image.tar`, read with `unzip -p`. The `Dockerfile` unpacks it and turns its
+  rootfs into the filesystem of `mietzen/unifi-os`.
 
 - **pin**: the UniFi OS Server release the image is built from, recorded in
   `uos-version.env` (version plus installer URL and SHA256 for `amd64` and `arm64`).
