@@ -37,6 +37,8 @@ docs/                    # Architecture, ADRs, agent docs
 | `uos-update.yml` | Daily schedule + manual dispatch | Check Ubiquiti's firmware feed, bump `uos-version.env`, create the GitHub release that triggers `docker.yml` |
 | `auto-merge-dependabot.yml` | Dependabot PR opened | Enables auto-merge via GitHub App token |
 
+`docker.yml` ends in a `Check-Build` gate that runs on `always()`: a failed `Setup`, `Build` or `Shared-Manifest` fails the run, and a `Setup` that was skipped on purpose — only legal for a closed pull request that is not a merged Dependabot docker PR — passes it.
+
 ### Dependabot
 
 Watches two ecosystems:

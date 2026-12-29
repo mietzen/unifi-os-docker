@@ -246,16 +246,42 @@ jobs:
       - Build
       - Shared-Manifest
     steps:
-      - run: |
+      - name: Check job results
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
+        run: |
+          set -uo pipefail
           setup="${{ needs.Setup.result }}"
-          result="${{ needs.Build.result }}"
+          build="${{ needs.Build.result }}"
           manifest="${{ needs.Shared-Manifest.result }}"
+
+          # Setup has no dependencies, so "skipped" can only mean that its own
+          # job condition decided this event has nothing to build: a closed pull
+          # request that is not a merged Dependabot docker PR. Every other event
+          # (release, dispatch, open PR, merged Dependabot docker PR) has to run
+          # it, so a skipped Setup there is an error.
+          if [[ "${setup}" == "skipped" ]]; then
+            if [[ "${EVENT_NAME:-}" != "pull_request" || "${PR_ACTION:-}" != "closed" ]]; then
+              echo "::error::Setup was skipped for ${EVENT_NAME:-unknown} (${PR_ACTION:-}) but has to run for this event"
+              exit 1
+            fi
+            if [[ "${build}" != "skipped" || "${manifest}" != "skipped" ]]; then
+              echo "::error::Setup was skipped but Build (${build}) or Shared-Manifest (${manifest}) did not"
+              exit 1
+            fi
+            echo "Setup was skipped for a closed pull request, nothing was built - nothing to check"
+            exit 0
+          fi
+
           if [[ "${setup}" != "success" ]]; then
             echo "::error::Setup failed (${setup})"
             exit 1
           fi
-          if [[ ($result == "success" || $result == "skipped") && ($manifest == "success" || $manifest == "skipped") ]]; then
+
+          if [[ ("${build}" == "success" || "${build}" == "skipped") && ("${manifest}" == "success" || "${manifest}" == "skipped") ]]; then
             exit 0
-          else
-            exit 1
           fi
+
+          echo "::error::Build (${build}) or Shared-Manifest (${manifest}) failed"
+          exit 1
