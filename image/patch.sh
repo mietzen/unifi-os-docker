@@ -7,6 +7,9 @@
 #   * point the console and the apps at an *external* PostgreSQL 14 server
 #   * keep UniFi Network's data (including the embedded MongoDB) in /var/lib/unifi
 #   * drop the embedded PostgreSQL *server*, RabbitMQ and Erlang
+#   * mask the units that do nothing in a container (snmpd, smartmontools,
+#     networkd-dispatcher, apt-daily*, dpkg-db-backup*, fstrim*) and remove the
+#     one tmpfs mount that would otherwise need CAP_SYS_ADMIN
 #   * install our overlay (entrypoint, PostgreSQL shims, systemd stubs, ...)
 #
 # Every step asserts the state it expects, so a new upstream release makes the
@@ -296,7 +299,105 @@ need_file /usr/bin/mongod
 ln -sfn /dev/null "$(p /etc/systemd/system/getty@tty1.service)"
 
 # ---------------------------------------------------------------------------
-# 4. timedatectl: answer the NTP questions, forward everything else
+# 4. Prune: units a container can not use, and the last privileged operation
+#
+# All of these units start at boot without doing anything useful here: snmpd
+# binds UDP 161 although the configuration file its drop-in points at is not
+# part of the image, networkd-dispatcher waits for a systemd-networkd that is
+# not active, smartmontools is skipped on a VM (it only starts when it detects
+# no virtual machine), and the apt/dpkg/fstrim timers belong to a distribution
+# that is not updated in place inside a container.  They are masked exactly
+# like getty@tty1: an /etc/systemd/system/<unit> symlink to /dev/null, with the
+# *.wants links that pull them in removed.
+#
+# cron (three UOS jobs), journald, dbus, logind, the audit units
+# (unifi-audit-protect/cleanup, audit-shipper.socket, fluent-bit-audit) and
+# every unifi-* unit stay.
+# ---------------------------------------------------------------------------
+MASK_UNITS="snmpd.service networkd-dispatcher.service smartmontools.service
+            apt-daily.timer apt-daily.service apt-daily-upgrade.timer
+            apt-daily-upgrade.service dpkg-db-backup.timer dpkg-db-backup.service
+            fstrim.timer fstrim.service"
+MASK_WANTS_LINKS="multi-user.target.wants/snmpd.service
+                  multi-user.target.wants/networkd-dispatcher.service
+                  multi-user.target.wants/smartmontools.service
+                  timers.target.wants/apt-daily.timer
+                  timers.target.wants/apt-daily-upgrade.timer
+                  timers.target.wants/dpkg-db-backup.timer
+                  timers.target.wants/fstrim.timer"
+
+for unit in $MASK_UNITS; do
+    have "usr/lib/systemd/system/$unit" \
+        || die "expected /usr/lib/systemd/system/$unit in the upstream rootfs"
+    ln -sfn /dev/null "$(p "/etc/systemd/system/$unit")"
+    [ "$(readlink "$(p "/etc/systemd/system/$unit")")" = /dev/null ] \
+        || die "/etc/systemd/system/$unit is not masked"
+done
+for link in $MASK_WANTS_LINKS; do
+    rm -f "$(p "/etc/systemd/system/$link")"
+    need_gone "/etc/systemd/system/$link"
+done
+# smartd.service is only an alias for smartmontools.service in this payload.
+MASK_ALIASES="smartd.service"
+for unit in $MASK_ALIASES; do
+    rm -f "$(p "/etc/systemd/system/$unit")"
+    need_gone "/etc/systemd/system/$unit"
+done
+# The list above is what this payload ships.  Make sure no other *.wants link
+# (in /etc or in the vendor tree) still pulls in one of the masked units: a new
+# upstream release that enables one of them somewhere else must fail the build
+# instead of quietly keeping the unit around.
+for unit in $MASK_UNITS; do
+    leftover=$(find "$(p /etc/systemd/system)" "$(p /usr/lib/systemd/system)" \
+        -mindepth 2 -maxdepth 2 -path '*.wants/*' -name "$unit" -print 2>/dev/null)
+    [ -z "$leftover" ] \
+        || die "these links still pull in the masked unit $unit: $leftover"
+done
+# deb-systemd-helper remembers which units were enabled; drop its state for the
+# masked ones so a package reinstall can not enable them again.
+DSH_ENABLED=/var/lib/systemd/deb-systemd-helper-enabled
+if [ -d "$(p "$DSH_ENABLED")" ]; then
+    dsh_patterns=()
+    for unit in $MASK_UNITS $MASK_ALIASES; do
+        dsh_patterns+=(-o -name "$unit*")
+    done
+    unset 'dsh_patterns[0]'
+    find "$(p "$DSH_ENABLED")" -depth \( "${dsh_patterns[@]}" \) -exec rm -rf {} +
+    leftover=$(find "$(p "$DSH_ENABLED")" \( "${dsh_patterns[@]}" \) -print)
+    [ -z "$leftover" ] \
+        || die "deb-systemd-helper still has enablement state for masked units: $leftover"
+fi
+
+# unifi.service mounts a 64 MB tmpfs on /var/opt/unifi/tmp (mount_tmpfs_dir in
+# unifi-network-service-helper) before the Network application starts.  That
+# mount is the only reason this image would ever need CAP_SYS_ADMIN for the
+# application itself, and nothing depends on /var/opt/unifi/tmp being a tmpfs:
+# the helper creates the directory right before mounting over it (mkdir -p and
+# chown a few lines above the mount), so without the mount it simply stays a
+# plain directory on the container root filesystem.  The mount line, and only
+# that line, is commented out; unmount_tmpfs_dir() in the cleanup path already
+# checks is_mountpoint and is a no-op then.
+NET_HELPER=/usr/sbin/unifi-network-service-helper
+need_file "$NET_HELPER"
+if grep -qE '^[[:space:]]*mount -t tmpfs' "$(p "$NET_HELPER")"; then
+    sed -i -E \
+        's|^([[:space:]]*)mount -t tmpfs .*|\1# uos-docker: tmpfs mount disabled, the plain directory is used|' \
+        "$(p "$NET_HELPER")"
+fi
+if grep -qE '^[[:space:]]*mount -t tmpfs' "$(p "$NET_HELPER")"; then
+    die "failed to disable the tmpfs mount in $NET_HELPER"
+fi
+# The sed above only fires when its anchor matches.  Without this marker the
+# helper was rephrased upstream and the image would silently need CAP_SYS_ADMIN
+# again, so insist on our comment being there (it stays on a re-run, when the
+# mount line is already a comment).
+grep -qF 'uos-docker: tmpfs mount disabled' "$(p "$NET_HELPER")" \
+    || die "no 'uos-docker: tmpfs mount disabled' marker in $NET_HELPER: the tmpfs mount line changed upstream, refusing to build an image that needs CAP_SYS_ADMIN"
+grep -qE '^[[:space:]]*mkdir -p "\$TMPFS_DIR"' "$(p "$NET_HELPER")" \
+    || die "$NET_HELPER no longer creates \$TMPFS_DIR, /var/opt/unifi/tmp would be missing"
+
+# ---------------------------------------------------------------------------
+# 5. timedatectl: answer the NTP questions, forward everything else
 #
 # unifi-core polls `timedatectl show --property=NTPSynchronized` and refuses
 # logins while it reports "no".  A container has no NTP daemon of its own.
@@ -311,7 +412,7 @@ fi
 [ -x "$(p "$REAL_TIMEDATECTL")" ] || die "/$REAL_TIMEDATECTL missing"
 
 # ---------------------------------------------------------------------------
-# 5. Overlay: our own files
+# 6. Overlay: our own files
 # ---------------------------------------------------------------------------
 STUB_UNITS="postgresql.service postgresql@14-main.service postgresql@14-apps.service
             postgresql-cluster@14-main.service postgresql-cluster@14-apps.service
@@ -372,7 +473,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 6. Final verification
+# 7. Final verification
 # ---------------------------------------------------------------------------
 if [ -n "$OVERLAY" ]; then
     for unit in $STUB_UNITS; do
@@ -427,7 +528,16 @@ for bin in $PG_KEEP_CLIENTS; do
     [ -L "$(p "/usr/bin/$bin")" ] || die "/usr/bin/$bin is not a pg_wrapper symlink any more"
 done
 [ -e "$(p /usr/bin/psql)" ] || die "/usr/bin/psql missing"
-[ -L "$(p /etc/systemd/system/getty@tty1.service)" ] || die "getty@tty1.service is not masked"
+for unit in getty@tty1.service $MASK_UNITS; do
+    [ "$(readlink "$(p "/etc/systemd/system/$unit")")" = /dev/null ] \
+        || die "/etc/systemd/system/$unit is not masked"
+done
+for link in $MASK_WANTS_LINKS; do
+    need_gone "/etc/systemd/system/$link"
+done
+if grep -qE '^[[:space:]]*mount -t tmpfs' "$(p "$NET_HELPER")"; then
+    die "$NET_HELPER still mounts a tmpfs"
+fi
 [ "$(readlink "$(p /usr/lib/unifi/data)")" = "/var/lib/unifi" ] \
     || die "/usr/lib/unifi/data does not point at /var/lib/unifi"
 

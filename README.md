@@ -31,12 +31,14 @@ release.
 ## Requirements
 
 - Docker with Compose v2 — the compose file uses the Docker-only `cgroup: host` key
-- Podman works as well, but it wants `--systemd=always` instead and a converted compose
-  file without the `cgroup:` key
+- Podman should work with `--systemd=always` instead of `cgroup: host` and the same
+  `/sys/fs/cgroup` bind, but the setup here is verified with Docker
 - `linux/amd64` or `linux/arm64` host
-- The container runs `systemd` as PID 1, so it needs `privileged`, the host cgroup
-  namespace (`cgroup: host` in Compose, `--systemd=always` in Podman) and tmpfs mounts on
-  `/run`, `/run/lock` and `/tmp`
+- The container runs `systemd` as PID 1, so it needs the host cgroup namespace
+  (`cgroup: host` in Compose), a read-write bind of `/sys/fs/cgroup` and tmpfs mounts on
+  `/run`, `/run/lock` and `/tmp`. `privileged` and `cap_add` are **not** needed: the only
+  operation in the payload that wanted `CAP_SYS_ADMIN` — a tmpfs mount in UniFi Network's
+  start-up helper — is disabled in the image
 - Disk: the image is several GB (Ubiquiti's installer payload), plus the data volumes
 - **PostgreSQL 14 is a hard requirement.** UniFi Network's SQL is not compatible with
   PostgreSQL 15 or newer
@@ -45,6 +47,12 @@ release.
 exported into the container's systemd manager environment, so every service inside the
 container can read them — that is also what makes `sudo -E` work in there. Keep that in
 mind before you run anything untrusted inside the container.
+
+**Note on isolation:** the read-write bind of `/sys/fs/cgroup` gives root inside the
+container write access to the host's cgroup tree. systemd's unit sandboxing (`ProtectSystem`,
+`PrivateTmp`, `ProtectHome`, …) is silently skipped without `SYS_ADMIN` — upstream's own
+`fluent-bit-audit` drop-in already assumes that. The container itself runs without
+`privileged` and without any added capability.
 
 ## Quick start
 
@@ -123,6 +131,8 @@ PostgreSQL and RabbitMQ data to have a complete backup.
 | 3478 | UDP | STUN |
 | 10001 | UDP | Device discovery |
 | 5514 | UDP | Syslog |
+
+SNMP is not served — see [Limitations](#limitations).
 
 The console serves a self-signed certificate (CN `unifi.local`) that is generated on first
 start into `/data/unifi-core/config/` — `unifi-core.crt`, `unifi-core.key` and `ca.crt`.
@@ -269,8 +279,9 @@ The image is built from Ubiquiti's own installer, not from a rebuilt rootfs:
 4. The patches described in [docs/architecture.md](docs/architecture.md) are applied: the
    embedded PostgreSQL 16 tree and the PostgreSQL 14 server binaries are removed (the
    PostgreSQL 14 client tools stay, the systemd units become no-op stubs), RabbitMQ/Erlang
-   is removed, database calls are pointed at the external services, and our entrypoint
-   renders the configuration for them on boot.
+   is removed, the units a container cannot use are masked (see
+   [Limitations](#limitations)), database calls are pointed at the external services, and
+   our entrypoint renders the configuration for them on boot.
 
 Both architectures come out of the same Dockerfile and the same patch set; only the
 installer — and with it `FIRMWARE_PLATFORM` — differs between `amd64` and `arm64`.
@@ -289,10 +300,34 @@ installer — and with it `FIRMWARE_PLATFORM` — differs between `amd64` and `a
 
 Tags: `latest`, `6.0.24`, `6.0.24-amd64`, `6.0.24-arm64`, `amd64`, `arm64`.
 
+## Limitations
+
+- **No SNMP.** `snmpd.service` is masked out of the image — it binds UDP 161, but the
+  configuration file its drop-in points at is not part of Ubiquiti's payload. Nothing
+  listens on port 161 and the console's SNMP page cannot start it.
+- **`/var/opt/unifi/tmp` is a plain directory**, not a 64 MB tmpfs. Upstream mounts a tmpfs
+  there from `/usr/sbin/unifi-network-service-helper`; that mount was the last operation
+  needing `CAP_SYS_ADMIN`, and nothing depends on it being a tmpfs.
+- **`/data/audit` never becomes immutable.** UniFi's audit protection calls `chattr`/`lsattr`,
+  which are not part of the UOS payload, so the `+a` attribute is never applied — with or
+  without capabilities.
+- **systemd's unit sandboxing does not apply** inside the container (see the isolation note
+  above).
+- **Distro timers are masked.** `apt-daily*`, `dpkg-db-backup*` and `fstrim*` belong to a
+  distribution that is not updated in place inside a container, and `smartmontools` /
+  `networkd-dispatcher` wait for hardware and a `systemd-networkd` that a container does not
+  have.
+
 ## Troubleshooting
 
 - **Container restarts / units failed** — `docker exec unifi-os systemctl --failed` and
-  `docker compose logs unifi-os`.
+  `docker compose logs unifi-os`. A healthy container reports `systemctl is-system-running`
+  as `running`, with no failed units.
+- **Container exits immediately** — the read-write bind of `/sys/fs/cgroup` is missing;
+  systemd cannot create its cgroup hierarchy without it.
+- **`Failed to remount root directory as MS_SLAVE: Permission denied`** — `cap_add: SYS_ADMIN`
+  was added without `security_opt: apparmor:unconfined`. Drop the `cap_add`: the image needs
+  no capabilities.
 - **`password authentication failed` for a UniFi OS role** — the role in the external
   PostgreSQL was created with a different password than `PGPASSWORD`; re-run the role
   bootstrap from [PostgreSQL setup](#postgresql-setup):

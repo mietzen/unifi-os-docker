@@ -60,8 +60,57 @@ whose `ExecStart` is `/bin/true` with `RemainAfterExit=yes`:
 
 Upstream's `Wants=` links still point at them, so the boot graph is unchanged and nothing
 waits for a service that will never come up. The RabbitMQ high-tier-tuning drop-in and
-`epmd` unit/socket links are dropped, and `getty@tty1.service` (upstream wants a console
-getty) is masked.
+`epmd` unit/socket links are dropped.
+
+## What is masked
+
+`getty@tty1.service` (upstream wants a console getty) and every unit that either does
+nothing useful in a container or would need a capability are **masked**: an
+`/etc/systemd/system/<unit>` symlink to `/dev/null`, with the `*.wants` links that pulled
+them in removed, plus the `deb-systemd-helper` enablement state so a package reinstall
+cannot re-enable them.
+
+| Masked | Why |
+| --- | --- |
+| `snmpd.service` | binds UDP 161, but the configuration file its drop-in points at is not part of the payload |
+| `networkd-dispatcher.service` | waits for a `systemd-networkd` that is not active |
+| `smartmontools.service` (+ the `smartd.service` alias) | is skipped on a VM — it only starts when it detects no virtual machine |
+| `apt-daily.timer`, `apt-daily.service`, `apt-daily-upgrade.timer`, `apt-daily-upgrade.service`, `dpkg-db-backup.timer`, `dpkg-db-backup.service`, `fstrim.timer`, `fstrim.service` | distribution maintenance for an OS that is not updated in place inside a container |
+
+Kept: `cron`, `dbus`, `systemd-journald`, `systemd-logind`, the audit units
+(`fluent-bit-audit`, `unifi-audit-protect`, `unifi-audit-cleanup.timer`,
+`audit-shipper.socket`), `logrotate.timer`, `systemd-tmpfiles-clean.timer` and every
+`unifi-*` unit.
+
+## What the container needs
+
+The last operation in the payload that wanted `CAP_SYS_ADMIN` was a tmpfs mount in UniFi
+Network's start-up helper (`/usr/sbin/unifi-network-service-helper`); with that mount
+disabled the image runs **without `privileged` and without any `cap_add`**. The masked
+units above are hygiene — they keep the boot quiet, they are not what removed the
+capability.
+
+| Needed | Why |
+| --- | --- |
+| `cgroup: host` (`--cgroupns=host`, Podman `--systemd=always`) | systemd has to own the cgroup namespace |
+| `/sys/fs/cgroup:/sys/fs/cgroup:rw` bind | systemd creates its cgroup hierarchy there; without the read-write bind the container exits immediately |
+| tmpfs on `/run`, `/run/lock`, `/tmp` | paths systemd and UOS expect to be writable and disposable |
+
+With that, `systemctl is-system-running` reports `running` (not `degraded`), zero failed
+units, the UniFi application units active and `https://<container>:443` answering.
+
+Three things to know about the boundaries:
+
+- **Do not add `cap_add: SYS_ADMIN` on its own.** Without
+  `security_opt: apparmor:unconfined` systemd then fails at boot with *Failed to remount
+  root directory as MS_SLAVE: Permission denied*.
+- **Unit sandboxing is skipped.** `ProtectSystem`, `PrivateTmp`, `ProtectHome` and friends
+  have no effect without `SYS_ADMIN`; upstream's own `fluent-bit-audit` drop-in already
+  assumes that. The read-write `/sys/fs/cgroup` bind, on the other hand, does give root
+  inside the container write access to the host's cgroup tree.
+- **`LINUX_IMMUTABLE` is not needed either.** UniFi's audit protection wants `+a` on
+  `/data/audit`, but `chattr`/`lsattr` are not part of the UOS payload, so the attribute is
+  never applied — privileged or not.
 
 ## Patches applied to the image
 
@@ -70,6 +119,8 @@ getty) is masked.
 | `unifi-core_advanced`: `discoveryClientUrl` points at `localhost` instead of `host.docker.internal` | that hostname does not resolve inside the container |
 | `/etc/default/unifi`: `UNIFI_DATA_DIR=/var/lib/unifi`, `UNIFI_MONGODB_DATA_DIR=/var/lib/unifi/db`, plus a `/usr/lib/unifi/data` symlink | puts UniFi Network's data, including the embedded MongoDB, on a volume |
 | PostgreSQL and RabbitMQ removed, units stubbed (see above) | split-container design |
+| Units a container cannot use masked, their `*.wants` links and `smartd.service` alias removed | no capabilities, no failed units — see [What is masked](#what-is-masked) |
+| `/usr/sbin/unifi-network-service-helper`: the `mount -t tmpfs … /var/opt/unifi/tmp` line is commented out, the `mkdir`/`chown` above it stay | that mount was the last operation needing `CAP_SYS_ADMIN`; nothing depends on `/var/opt/unifi/tmp` being a tmpfs |
 | `pg-wrapper` (`psql`, `createdb`, `createuser`, `dropdb`, `dropuser`, `pg_dump`, `pg_restore` symlinks) | UniFi OS calls those binaries without connection parameters; the wrapper injects `PGHOST`/`PGPORT`, resolves the password for the role the call authenticates as — `-U <role>`, otherwise the effective user, which is what `sudo -u postgres …` calls are — from `/data/postgres-roles`, and adds `--no-password` |
 | `dropuser` is a no-op | the console's restore drops and recreates roles without a password, which would lock every service out of the external database |
 | `timedatectl` wrapper (`/usr/bin/timedatectl.real` keeps the original) | `unifi-core` refuses console logins while `timedatectl show --property=NTPSynchronized` reports `no`, which is always the case in a container |

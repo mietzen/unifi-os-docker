@@ -13,8 +13,12 @@ services:
     image: mietzen/unifi-os:latest
     container_name: unifi-os
     restart: unless-stopped
-    # systemd needs to own the cgroup namespace and real privileges.
-    privileged: true
+    # No `privileged` and no `cap_add`: the image masks every unit that would
+    # need a capability. systemd only needs the host cgroup namespace and a
+    # writable view of the cgroup tree.
+    # Do not add `cap_add: [SYS_ADMIN]` on its own - without
+    # `security_opt: [apparmor:unconfined]` systemd then fails at boot with
+    # "Failed to remount root directory as MS_SLAVE: Permission denied".
     cgroup: host
     stop_grace_period: 3m
     tmpfs:
@@ -46,6 +50,10 @@ services:
       - "10001:10001/udp" # device discovery
       - "5514:5514/udp" # syslog
     volumes:
+      # systemd creates its cgroup hierarchy here; without this read-write bind
+      # the container exits immediately. It also gives root inside the container
+      # write access to the host's cgroup tree.
+      - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - ./data/unifi-os/data:/data
       - ./data/unifi-os/srv:/srv
       - ./data/unifi-os/persistent:/persistent

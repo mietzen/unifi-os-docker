@@ -78,7 +78,7 @@ UOS_FEED_FILE=fixture.json ./scripts/uos-latest.sh --write
 ./scripts/smoke-test.sh mietzen/unifi-os:6.0.24-amd64-1 linux-x64 6.0.24
 ```
 
-The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-management` + the built image, then check that `unifi-core`, `ulp-go`, `unifi-mongodb`, `unifi` and `nginx` reach `active` and that `https://<container>:443` answers. It needs privileged containers and a few minutes of first-boot time, so it does not run in CI. That boot has been run on `amd64`; `arm64` is built from the same Dockerfile, patches and smoke test.
+The manual end-to-end test is a real boot: `postgres:14` + `rabbitmq:3.13-management` + the built image started with the repo's `docker-compose.yml` (`cgroup: host` plus a read-write `/sys/fs/cgroup` bind — no `privileged`, no `cap_add`), then check that `unifi-core`, `ulp-go`, `unifi-mongodb`, `unifi` and `nginx` reach `active`, that `systemctl is-system-running` reports `running` with no failed units and that `https://<container>:443` answers. It needs a Docker host that allows the cgroup bind and a few minutes of first-boot time, so it does not run in CI. That boot has been run on `amd64`; `arm64` is built from the same Dockerfile, patches and smoke test.
 
 ## Coding Conventions
 
